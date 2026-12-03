@@ -108,7 +108,7 @@ impl Client {
         self.next_id += 1;
         let req = Request {
             id,
-            method: method.to_owned(),
+            method: protocol::wire_method(method, &params).to_owned(),
             params,
         };
         let mut line = serde_json::to_string(&req).map_err(|e| CallError::Write(e.into()))?;

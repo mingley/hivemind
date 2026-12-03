@@ -16,8 +16,8 @@ use hivemind_core::{
     Method, Origin, Outcome, Provenance, RetractReason, Scope, Timestamp,
 };
 use hivemind_engine::{
-    BriefRequest, ClaimDetail, DEFAULT_EXPAND_TOP, Query, Recall, Receipt, Remember, Store,
-    render_card,
+    BriefRequest, ClaimDetail, DEFAULT_EXPAND_TOP, Query, Recall, Receipt, RecordedWindow,
+    Remember, Store, render_card,
 };
 use serde::Serialize;
 
@@ -243,6 +243,13 @@ struct RememberArgs {
     /// Entity the claim is about, such as pkg:cargo/openssl-sys (repeatable).
     #[arg(long = "about", value_name = "ENTITY")]
     about: Vec<String>,
+    /// Attach this entity and create only if its scope has no active claim about it.
+    /// For file evidence use `put`, then pass --evidence-artifact.
+    #[arg(long, value_name = "ENTITY", conflicts_with = "files")]
+    if_absent_about: Option<String>,
+    /// Hash of an already stored evidence artifact (repeatable).
+    #[arg(long = "evidence-artifact", value_name = "HASH")]
+    evidence_artifacts: Vec<BlobHash>,
     /// Condition under which the claim holds, such as os=macos or
     /// dep:cargo/serde=^1.0 (repeatable).
     #[arg(long = "when", value_name = "KEY=VALUE", value_parser = parse_pair)]
@@ -325,6 +332,15 @@ struct RecallArgs {
     /// Include superseded, invalidated, and retracted claims.
     #[arg(long)]
     history: bool,
+    /// Show matching assertions oldest first, including historical claims.
+    #[arg(long)]
+    timeline: bool,
+    /// Recorded at or after this UTC date, timestamp, or lookback such as 7d.
+    #[arg(long, value_name = "TIME")]
+    since: Option<String>,
+    /// Recorded before this UTC date, timestamp, or lookback such as 1h.
+    #[arg(long, value_name = "TIME")]
+    before: Option<String>,
     /// Include claims whose conditions don't match the context.
     #[arg(long)]
     all_contexts: bool,
@@ -351,7 +367,7 @@ struct BriefArgs {
     /// Maximum claims to include in the briefing [default: 3].
     #[arg(long)]
     limit: Option<usize>,
-    /// Token budget for the briefing [default: 600].
+    /// Estimated token budget for the rendered briefing [default: 900].
     #[arg(long)]
     budget: Option<usize>,
     /// Read Copilot/Claude hook JSON from stdin (`prompt`, `cwd`) and emit `{"additionalContext": ...}` fail-open.
@@ -736,6 +752,12 @@ fn run(cli: Cli) -> Result<()> {
                 about: args.about,
                 context: context(&args.context),
                 include_history: args.history,
+                timeline: args.timeline,
+                recorded: RecordedWindow::parse(
+                    args.since.as_deref(),
+                    args.before.as_deref(),
+                    Timestamp::now(),
+                )?,
                 include_inapplicable: args.all_contexts,
                 limit: args.limit,
                 budget_tokens: args.budget,
@@ -964,7 +986,7 @@ fn run_via_daemon(
             }
         }
         Command::Remember(args) => {
-            let mut evidence_artifacts = Vec::new();
+            let mut evidence_artifacts = args.evidence_artifacts.clone();
             for path in &args.evidence.files {
                 let bytes =
                     fs::read(path).with_context(|| format!("reading {}", path.display()))?;
@@ -1007,6 +1029,7 @@ fn run_via_daemon(
                 "kind": args.kind,
                 "scope": args.scope,
                 "about": args.about,
+                "if_absent_about": args.if_absent_about,
                 "when": args.when,
                 "fields": args.fields,
                 "origin": args.origin,
@@ -1045,6 +1068,9 @@ fn run_via_daemon(
                 "about": args.about,
                 "ctx": ctx,
                 "history": args.history,
+                "timeline": args.timeline,
+                "since": args.since,
+                "before": args.before,
                 "all_contexts": args.all_contexts,
                 "limit": args.limit,
                 "budget": args.budget,
@@ -1523,12 +1549,7 @@ fn context(args: &ContextArgs) -> Context {
     ctx
 }
 
-fn infer_hook_scope(cwd_opt: Option<&str>) -> Option<Scope> {
-    let raw = cwd_opt?;
-    if raw.trim().is_empty() {
-        return None;
-    }
-    let path = Path::new(raw);
+fn infer_hook_scope(path: &Path) -> Option<Scope> {
     let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
         let home_resolved = fs::canonicalize(&home).unwrap_or(home);
@@ -1537,7 +1558,9 @@ fn infer_hook_scope(cwd_opt: Option<&str>) -> Option<Scope> {
         }
     }
     let name = std::process::Command::new("git")
-        .args(["-C", raw, "rev-parse", "--show-toplevel"])
+        .arg("-C")
+        .arg(path)
+        .args(["rev-parse", "--show-toplevel"])
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .output()
@@ -1604,65 +1627,48 @@ fn run_hook_brief(
             .to_owned()
     };
 
-    let hook_cwd: Option<PathBuf> = payload
-        .get("cwd")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
-        .or_else(|| workspace_root(&args.context))
+    let hook_cwd = args
+        .context
+        .workspace
+        .clone()
+        .or_else(|| {
+            payload
+                .get("cwd")?
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+        })
         .or_else(|| std::env::current_dir().ok());
 
     let mut scopes = args.scopes.clone();
-    if scopes.is_empty() {
-        let cwd_str = payload.get("cwd").and_then(|v| v.as_str());
-        if let Some(inferred) = infer_hook_scope(cwd_str) {
-            scopes.push(inferred);
-        }
+    if scopes.is_empty()
+        && let Some(inferred) = hook_cwd.as_deref().and_then(infer_hook_scope)
+    {
+        scopes.push(inferred);
     }
-    if !scopes.is_empty() && !scopes.contains(&Scope::Global) {
+    if !scopes.contains(&Scope::Global) {
         scopes.push(Scope::Global);
     }
 
-    let ctx_map = context(&args.context);
-    let rendered = if let Ok(mut client) = hivemind::client::Client::connect(dir) {
-        let ctx_vec: Vec<(String, String)> = ctx_map.into_iter().collect();
-        let val = client.call(
-            "brief",
-            serde_json::json!({
-                "query": query_text,
-                "scopes": scopes,
-                "ctx": ctx_vec,
-                "workspace": hook_cwd,
-                "limit": args.limit,
-                "budget": args.budget,
-            }),
-        )?;
-        val.get("rendered")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_owned()
-    } else {
-        let mut backend = hivemind::backend::Backend::open_with_embedder(dir, no_fsync, embedder)?;
-        if backend.is_daemon() {
-            let ctx_vec: Vec<(String, String)> = ctx_map.into_iter().collect();
-            let val = backend
-                .call_daemon(
-                    "brief",
-                    serde_json::json!({
-                        "query": query_text,
-                        "scopes": scopes,
-                        "ctx": ctx_vec,
-                        "workspace": hook_cwd,
-                        "limit": args.limit,
-                        "budget": args.budget,
-                    }),
-                )?
-                .unwrap_or(serde_json::Value::Null);
-            val.get("rendered")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_owned()
-        } else if let Some(store) = backend.store() {
+    let mut context_args = args.context.clone();
+    if context_args.here {
+        context_args.workspace = hook_cwd.clone();
+    }
+    let ctx_map = context(&context_args);
+    let backend = hivemind::backend::Backend::open_with_embedder(dir, no_fsync, embedder)?;
+    let rendered = match backend {
+        hivemind::backend::Backend::Daemon(mut client) => {
+            let ctx: Vec<_> = ctx_map.into_iter().collect();
+            let result = client.call(
+                "brief",
+                serde_json::json!({
+                    "query": query_text, "scopes": scopes, "ctx": ctx, "workspace": hook_cwd,
+                    "limit": args.limit, "budget": args.budget,
+                }),
+            )?;
+            result["rendered"].as_str().unwrap_or_default().to_owned()
+        }
+        hivemind::backend::Backend::Local(store) => {
             store
                 .brief(&BriefRequest {
                     text: query_text,
@@ -1674,20 +1680,15 @@ fn run_hook_brief(
                     ..BriefRequest::default()
                 })
                 .rendered
-        } else {
-            String::new()
         }
     };
 
-    if !rendered.trim().is_empty() {
-        let context_msg = format!(
-            "{}\n(Matched Hivemind claims above are already expanded with full text, fields, and citations; skip calling hivemind recall/show unless searching additional topics.)",
-            rendered.trim_end()
-        );
-        println!(
-            "{}",
-            serde_json::json!({ "additionalContext": context_msg })
-        );
+    // Verify the response as well: a running daemon may predate the CLI.
+    let budget = args
+        .budget
+        .unwrap_or(hivemind_engine::DEFAULT_BRIEF_BUDGET_TOKENS);
+    if !rendered.is_empty() && hivemind_engine::recall::estimate_tokens(&rendered) <= budget {
+        println!("{}", serde_json::json!({ "additionalContext": rendered }));
     }
     Ok(())
 }
@@ -1744,6 +1745,12 @@ fn remember(store: &Store, actor: &Actor, args: RememberArgs, out: &Output) -> R
             }
         }
     }
+    let mut evidence: Vec<_> = args
+        .evidence_artifacts
+        .into_iter()
+        .map(EvidenceRef::Artifact)
+        .collect();
+    evidence.extend(collect_evidence(store, actor, &args.evidence)?);
     data.provenance = Provenance {
         method: args.method.unwrap_or(if actor.kind == ActorKind::Human {
             Method::Human
@@ -1751,7 +1758,7 @@ fn remember(store: &Store, actor: &Actor, args: RememberArgs, out: &Output) -> R
             Method::AgentAuthored
         }),
         origin: args.origin,
-        evidence: collect_evidence(store, actor, &args.evidence)?,
+        evidence,
         citations,
         derived_from: resolve_all(store, &args.derived_from)?,
     };
@@ -1760,7 +1767,7 @@ fn remember(store: &Store, actor: &Actor, args: RememberArgs, out: &Output) -> R
         supersedes: resolve_all(store, &args.supersedes)?,
         idempotency_key: args.idempotency_key,
     };
-    let receipt = store.remember(actor, request)?;
+    let receipt = store.remember_with_guard(actor, request, args.if_absent_about.as_deref())?;
     if out.json {
         return out.print_json(&receipt);
     }

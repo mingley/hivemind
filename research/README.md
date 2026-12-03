@@ -27,3 +27,8 @@ Treat numbers as the sources' numbers: vendor benchmarks are leads, not proof.
 | 07 | [Embeddings and local inference](07-embeddings-and-local-inference.md) | Which models and runtimes for a lean local service? | Lexical search always on; `bge-small` int8 as the default hybrid; model2vec as the pure-Rust fallback; version every embedding space |
 | 08 | [Computational hippocampus](08-computational-hippocampus.md) | Which hippocampal theories yield testable engineering mechanisms? | Cards as keys, evidence as values; boundary episodes; salience as weight, not gate; gain × need consolidation; 9 rejected metaphors |
 | 09 | [Engine design techniques](09-engine-design-techniques.md) | How to build our own all-Rust engine correctly | "Bitcask with segments"; one record per commit; fatal fsync errors; torn tail vs corruption; simulated-filesystem crash testing |
+
+## Shared decisions and time-aware recall, December 3, 2026
+
+- **[V]** LangGraph lets an agent retrieve a cross-session memory using a namespace and key. **[Inf]** In Hivemind, a team can use a scope and an exact `about` entity for this workflow. An atomic conditional create lets whichever agent arrives first establish the initial claim. [LangGraph memory storage](https://docs.langchain.com/oss/python/concepts/memory#memory-storage)
+- **[V]** LongMemEval tests knowledge updates, temporal reasoning, and abstention, and reports retrieval gains from narrowing the time searched. **[Inf]** Hivemind can expose the assertion date and replacement history directly, giving the caller evidence for when a decision was recorded and which revision is current. [LongMemEval, ICLR 2025](https://proceedings.iclr.cc/paper_files/paper/2025/hash/d813d324dbf0598bbdc9c8e79740ed01-Abstract-Conference.html)

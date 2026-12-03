@@ -31,7 +31,7 @@ use crate::fsutil;
 use crate::indexseg::LexicalSegment;
 use crate::lexical::DEFAULT_MAX_TERMS;
 use crate::log::{DEFAULT_SEGMENT_BYTES, Durability, Log, LogView, Recovery};
-use crate::recall::{self, Card, ClaimDetail, Flag, Query, Recall};
+use crate::recall::{self, Card, ClaimDetail, Flag, Query, Recall, RecallMode};
 use crate::snapshot::{self, SnapshotInfo};
 use crate::state::{ArtifactRow, LeaseRow, State};
 use crate::vector::{Embedder, EmbeddingSpace};
@@ -483,12 +483,29 @@ impl Store {
 
     /// Records a new claim, optionally superseding active claims in the same event.
     pub fn remember(&self, actor: &Actor, request: Remember) -> Result<Receipt> {
+        self.remember_with_guard(actor, request, None)
+    }
+
+    /// If an entity is supplied, attach it to the new claim and create the claim only
+    /// if its scope has no active claim about that entity. An acknowledged retry still
+    /// returns its original receipt.
+    pub fn remember_with_guard(
+        &self,
+        actor: &Actor,
+        request: Remember,
+        if_absent_about: Option<&str>,
+    ) -> Result<Receipt> {
         let Remember {
             mut data,
             supersedes,
             idempotency_key,
         } = request;
         sanitize(&mut data);
+        let if_absent_about = if_absent_about.map(clean_entity);
+        if let Some(entity) = &if_absent_about {
+            data.about.retain(|key| key != entity);
+            data.about.push(entity.clone());
+        }
         if data.review_by.is_none() {
             data.review_by = default_review_by(data.kind, Timestamp::now());
         }
@@ -503,6 +520,11 @@ impl Store {
         let _maintenance = self.maintenance.lock();
         let receipt = self
             .commit(actor, idempotency_key, |state| {
+                if let Some(entity) = if_absent_about
+                    && let Some(claim) = state.active_about_in_scope(&entity, &data.scope)
+                {
+                    return Err(Error::EntityExists { claim, entity, scope: data.scope });
+                }
                 if state.claims().len() >= self.max_claims {
                     return Err(Error::Invalid(format!("store capacity reached ({} claims); raise HIVEMIND_MAX_CLAIMS only after provisioning its memory budget", self.max_claims)));
                 }
@@ -1149,7 +1171,8 @@ impl Store {
         let Some(row) = state.row(&claim) else {
             return Vec::new();
         };
-        let mut found = state.search_lexical(statement, std::slice::from_ref(&row.scope), false);
+        let mut found =
+            state.search_candidates(statement, std::slice::from_ref(&row.scope), &[], false);
         let own = found
             .iter()
             .find(|(doc, _)| *doc == row.doc)
@@ -1219,15 +1242,20 @@ impl Store {
 
     // ----- reads --------------------------------------------------------
 
-    pub fn recall(&self, query: &Query) -> Recall {
+    fn rank_cards(&self, query: &Query, mode: RecallMode) -> Recall {
         let mut query = query.clone();
+        query.include_history |= query.timeline;
         if query.query_vector.is_none()
             && !query.text.trim().is_empty()
             && let Some(embedder) = self.embedder.lock().clone()
         {
             query.query_vector = Some(embedder.embed(&query.text));
         }
-        let mut res = recall::recall(&self.state.read(), &query);
+        recall::recall(&self.state.read(), &query, mode)
+    }
+
+    pub fn recall(&self, query: &Query) -> Recall {
+        let mut res = self.rank_cards(query, RecallMode::Search);
         if query.expand_top > 0 && !res.cards.is_empty() {
             let budget = query.budget_tokens.unwrap_or(recall::DEFAULT_BUDGET_TOKENS);
             let targets: Vec<(usize, u64)> = {
@@ -1261,151 +1289,147 @@ impl Store {
     /// Quarantined/untrusted claims (`origin = external`) and weak distractor overlaps
     /// are strictly excluded.
     pub fn brief(&self, req: &recall::BriefRequest) -> recall::Brief {
-        let limit = req.limit.unwrap_or(recall::DEFAULT_BRIEF_LIMIT).max(1);
+        let limit = req.limit.unwrap_or(recall::DEFAULT_BRIEF_LIMIT);
         let budget = req
             .budget_tokens
             .unwrap_or(recall::DEFAULT_BRIEF_BUDGET_TOKENS);
-        let candidate_limit = limit.saturating_mul(4).max(8);
-
-        let mut base = self.recall(&Query {
+        let mut query = Query {
             text: req.text.clone(),
             scopes: req.scopes.clone(),
             context: req.context.clone(),
-            limit: Some(candidate_limit),
-            budget_tokens: Some(budget.saturating_mul(4).max(2_400)),
+            limit: Some(limit.saturating_mul(4).max(8)),
+            // Apply the budget once to the actual Markdown, including its heading.
+            budget_tokens: Some(usize::MAX),
             now: req.now,
             min_offset: req.min_offset,
             entity_boost: true,
-            expand_top: 0,
             ..Query::default()
-        });
-
-        base.cards
-            .retain(|c| c.trust != TrustTier::Untrusted && !c.tainted);
-
-        if !req.text.trim().is_empty()
-            && let Some(top_score) = base.cards.first().map(|c| c.score)
-            && top_score > 0.0
-        {
-            let floor = top_score * recall::BRIEF_MIN_RELATIVE_SCORE;
-            base.cards.retain(|c| c.score >= floor);
-        }
-
-        // Fallback: when a prompt's wording didn't lexically match a small project store
-        // (<= 8 active trusted claims in the project scope), surface top salient project claims.
-        if base.cards.is_empty() && !req.text.trim().is_empty() {
-            let project_scopes: Vec<Scope> = req
-                .scopes
-                .iter()
-                .filter(|s| **s != Scope::Global)
-                .cloned()
-                .collect();
-            if !project_scopes.is_empty() {
-                let fallback = self.recall(&Query {
-                    text: String::new(),
-                    scopes: project_scopes,
-                    context: req.context.clone(),
-                    limit: Some(9),
-                    budget_tokens: Some(budget.saturating_mul(2).max(1_200)),
-                    now: req.now,
-                    entity_boost: false,
-                    expand_top: 0,
-                    ..Query::default()
-                });
-                let trusted: Vec<Card> = fallback
-                    .cards
-                    .into_iter()
-                    .filter(|c| c.trust != TrustTier::Untrusted && !c.tainted)
-                    .collect();
-                if trusted.len() <= 8 {
-                    base.matched = trusted.len();
-                    base.cards = trusted;
+        };
+        let mut base = self.rank_cards(&query, RecallMode::Brief);
+        if !req.text.trim().is_empty() {
+            if let Some(top) = base.cards.first() {
+                let floor = top.score * recall::BRIEF_MIN_RELATIVE_SCORE;
+                base.cards.retain(|card| card.score >= floor);
+            } else {
+                query
+                    .scopes
+                    .retain(|scope| matches!(scope, Scope::Project(_)));
+                if !query.scopes.is_empty() {
+                    query.text.clear();
+                    query.limit = Some(recall::SMALL_PROJECT_LIMIT);
+                    let fallback = self.rank_cards(&query, RecallMode::SmallProjectBrief);
+                    if fallback.matched <= recall::SMALL_PROJECT_LIMIT {
+                        base = fallback;
+                    }
                 }
             }
         }
 
-        let matched_trusted = base.cards.len();
-        let offsets: Vec<(Card, Option<u64>)> = {
-            let state = self.state.read();
-            base.cards
-                .into_iter()
-                .take(limit)
-                .map(|c| {
-                    let off = state.row(&c.id).map(|r| r.offset);
-                    (c, off)
-                })
-                .collect()
-        };
-
-        let mut kept = Vec::with_capacity(offsets.len());
-        let mut used_tokens = 0usize;
-        for (card, offset) in offsets {
-            let loaded_data = offset.and_then(|off| self.load_claim_data(off).ok());
-            let mut candidate = match &loaded_data {
-                Some(data) => recall::expand_card_with_data(&card, data),
-                None => card,
-            };
-            // Hydrate content-addressed cited file snapshots ONLY when the file does not exist
-            // in the reader's current workspace (zero overhead on same-repo reads).
-            if let (Some(ws), Some(data)) = (req.workspace.as_deref(), loaded_data.as_ref()) {
-                let artifact_candidates: Vec<(BlobHash, String)> = {
-                    let state = self.state.read();
-                    data.provenance
-                        .evidence
-                        .iter()
-                        .filter_map(|ev| match ev {
-                            EvidenceRef::Artifact(h) => state.artifacts.get(h).and_then(|art| {
-                                if art.origin == Origin::External || art.size > 8_192 {
-                                    return None;
-                                }
-                                let name = art.name.as_deref()?;
-                                let p = Path::new(name);
-                                if p.is_absolute()
-                                    || p.components()
-                                        .any(|c| matches!(c, std::path::Component::ParentDir))
-                                {
-                                    return None;
-                                }
-                                if ws.join(p).exists() {
-                                    return None;
-                                }
-                                Some((*h, name.to_owned()))
-                            }),
-                            _ => None,
-                        })
-                        .take(2)
-                        .collect()
-                };
-                for (hash, rel_name) in artifact_candidates {
-                    if let Ok(bytes) = self.artifact(&hash)
-                        && let Ok(utf8) = String::from_utf8(bytes)
-                    {
-                        let capped: String = utf8.chars().take(2_400).collect();
-                        if !capped.trim().is_empty() {
-                            candidate.snapshots.push((rel_name, capped));
+        let matched = base.cards.len();
+        let capacity_chars = budget.saturating_mul(recall::CHARS_PER_TOKEN);
+        let mut body_chars = 0;
+        let mut kept = Vec::new();
+        for compact in base.cards {
+            let header_chars = recall::brief_header(&req.scopes, kept.len() + 1)
+                .chars()
+                .count();
+            let available = capacity_chars.saturating_sub(body_chars + header_chars);
+            if kept.len() == limit || available == 0 {
+                break;
+            }
+            let compact_chars = recall::brief_entry(&compact).chars().count();
+            if compact_chars > available {
+                continue;
+            }
+            let offset = self.state.read().row(&compact.id).map(|r| r.offset);
+            let data = offset.and_then(|offset| self.load_claim_data(offset).ok());
+            let (mut card, mut chars) = (compact, compact_chars);
+            if let Some(data) = data {
+                let mut expanded = recall::expand_card_with_data(&card, &data);
+                let mut expanded_chars = recall::brief_entry(&expanded).chars().count();
+                if expanded_chars > available {
+                    // Prefer the full statement and its citations to a clipped
+                    // statement when only the supporting detail is too large.
+                    expanded.payload.clear();
+                    expanded.quotes.clear();
+                    expanded_chars = recall::brief_entry(&expanded).chars().count();
+                }
+                if expanded_chars <= available {
+                    card = expanded;
+                    chars = expanded_chars;
+                }
+                if let Some(workspace) = req.workspace.as_deref() {
+                    for snapshot in self.brief_snapshots(workspace, &data) {
+                        card.snapshots.push(snapshot);
+                        let with_snapshot = recall::brief_entry(&card).chars().count();
+                        if with_snapshot > available {
+                            card.snapshots.pop();
+                        } else {
+                            chars = with_snapshot;
                         }
                     }
                 }
             }
-            let single = recall::render_brief(&req.scopes, std::slice::from_ref(&candidate));
-            let cost = recall::estimate_tokens(&single);
-            if !kept.is_empty() && used_tokens + cost > budget {
-                break;
-            }
-            used_tokens += cost;
-            kept.push(candidate);
+            kept.push(card);
+            body_chars += chars;
         }
 
+        // In particular, a concurrent erasure can replace a log frame while
+        // the expanded claim or its evidence is being read.
+        let state = self.state.read();
+        if state.next_offset != base.as_of_offset {
+            kept.retain(|card| {
+                state.row(&card.id).is_some_and(|row| {
+                    row.status == Status::Active
+                        && row.scope == card.scope
+                        && recall::eligible_for_brief(&state, row)
+                })
+            });
+        }
+        drop(state);
+
         let rendered = recall::render_brief(&req.scopes, &kept);
-        let estimated_tokens = recall::estimate_tokens(&rendered);
         recall::Brief {
-            omitted: matched_trusted.saturating_sub(kept.len()),
-            matched: matched_trusted,
+            omitted: matched.saturating_sub(kept.len()),
+            matched,
             cards: kept,
-            estimated_tokens,
+            estimated_tokens: recall::estimate_tokens(&rendered),
             as_of_offset: base.as_of_offset,
             rendered,
         }
+    }
+
+    fn brief_snapshots<'a>(
+        &'a self,
+        workspace: &'a Path,
+        data: &'a ClaimData,
+    ) -> impl Iterator<Item = (String, String)> + 'a {
+        data.provenance
+            .evidence
+            .iter()
+            .filter_map(move |evidence| {
+                let EvidenceRef::Artifact(hash) = evidence else {
+                    return None;
+                };
+                let artifact = self.artifact_info(hash)?;
+                if artifact.origin != Origin::RepoFile || artifact.size > 8_192 {
+                    return None;
+                }
+                let name = artifact.name?;
+                let path = Path::new(&name);
+                if path.is_absolute()
+                    || path
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                    || workspace.join(path).try_exists().ok()?
+                {
+                    return None;
+                }
+                let text = String::from_utf8(self.artifact(hash).ok()?).ok()?;
+                let excerpt: String = text.chars().take(2_400).collect();
+                (!excerpt.trim().is_empty()).then_some((name, excerpt))
+            })
+            .take(2)
     }
 
     /// The full (L1) view of a claim. With a context, applicability is evaluated too.
@@ -1446,9 +1470,12 @@ impl Store {
 
     /// Resolves a full claim ID or a unique prefix of at least 4 hex digits.
     pub fn resolve(&self, text: &str) -> Result<ClaimId> {
-        let state = self.state.read();
-        if let Ok(id) = text.parse::<ClaimId>() {
-            return state
+        if text.len() >= 32
+            && let Ok(id) = text.parse::<ClaimId>()
+        {
+            return self
+                .state
+                .read()
                 .row(&id)
                 .map(|_| id)
                 .ok_or_else(|| Error::NotFound(format!("claim {id}")));
@@ -1463,13 +1490,10 @@ impl Store {
             return Err(Error::NotFound(format!("no claim matches `{text}`")));
         }
         let bits = u128::from_str_radix(prefix, 16).expect("valid UUID prefix");
-        let shift = (32 - prefix.len()) * 4;
-        let mut matches = state
-            .claims()
-            .iter()
-            .filter(|row| row.id.as_uuid().as_u128() >> shift == bits);
+        let state = self.state.read();
+        let mut matches = state.ids_with_prefix(bits, (32 - prefix.len()) * 4);
         match (matches.next(), matches.next()) {
-            (Some(row), None) => Ok(row.id),
+            (Some(id), None) => Ok(id),
             (None, _) => Err(Error::NotFound(format!("no claim matches `{text}`"))),
             (Some(_), Some(_)) => Err(Error::Invalid(format!(
                 "`{text}` matches more than one claim; use more digits"
@@ -1933,6 +1957,10 @@ fn check_evidence(state: &State, evidence: &[EvidenceRef]) -> Result<()> {
     Ok(())
 }
 
+fn clean_entity(entity: &str) -> String {
+    hygiene::strip_invisible(entity).trim().to_owned()
+}
+
 /// Strips invisible characters from every user-supplied string.
 fn sanitize(data: &mut ClaimData) {
     fn clean(text: &mut String) {
@@ -1951,8 +1979,7 @@ fn sanitize(data: &mut ClaimData) {
     clean(&mut data.statement);
     data.statement = data.statement.trim().to_owned();
     for entity in &mut data.about {
-        clean(entity);
-        *entity = entity.trim().to_owned();
+        *entity = clean_entity(entity);
     }
     data.payload.values_mut().for_each(clean_json);
     for evidence in &mut data.provenance.evidence {

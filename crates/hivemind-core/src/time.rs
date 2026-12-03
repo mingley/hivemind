@@ -11,7 +11,7 @@ pub const MAX_MILLIS: i64 = 253_402_300_799_999;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error(
-    "invalid time `{0}`; use RFC 3339 (2026-11-10T21:00:00Z), a date (2026-11-10), or a duration from now (90d)"
+    "invalid time `{0}`; use RFC 3339 (2026-11-10T21:00:00Z), a date (2026-11-10), or a duration (90d)"
 )]
 pub struct TimeParseError(pub String);
 
@@ -84,33 +84,39 @@ impl Timestamp {
     /// `90d` or `2h`, which is added to `now`. Results outside 1970–9999 are
     /// rejected.
     pub fn parse_relative(input: &str, now: Timestamp) -> Result<Self, TimeParseError> {
-        let parsed = Self::parse_unchecked(input, now)?;
-        if parsed.is_representable() {
-            Ok(parsed)
-        } else {
-            Err(TimeParseError(input.to_owned()))
-        }
+        Self::parse(input, |ms| now.plus_millis(ms))
     }
 
-    fn parse_unchecked(input: &str, now: Timestamp) -> Result<Self, TimeParseError> {
+    /// Parse a recording-time filter. A duration such as `7d` looks back from
+    /// `now`. Dates and timestamps refer to the same instants as in write APIs.
+    pub fn parse_lookback(input: &str, now: Timestamp) -> Result<Self, TimeParseError> {
+        Self::parse(input, |ms| now.plus_millis(-ms))
+    }
+
+    fn parse(input: &str, relative: impl FnOnce(i64) -> Self) -> Result<Self, TimeParseError> {
         let s = input.trim();
         let rfc3339 = if s.len() == 10 && s.as_bytes().get(4) == Some(&b'-') {
             format!("{s}T00:00:00Z")
         } else {
             s.to_owned()
         };
-        if let Ok(t) = humantime::parse_rfc3339_weak(&rfc3339) {
+        let parsed = if let Ok(t) = humantime::parse_rfc3339_weak(&rfc3339) {
             let ms = match t.duration_since(UNIX_EPOCH) {
                 Ok(d) => i64::try_from(d.as_millis()).unwrap_or(i64::MAX),
                 Err(e) => -i64::try_from(e.duration().as_millis()).unwrap_or(i64::MAX),
             };
-            return Ok(Self(ms));
-        }
-        if let Ok(d) = humantime::parse_duration(s) {
-            let ms = i64::try_from(d.as_millis()).unwrap_or(i64::MAX);
-            return Ok(Self(now.0.saturating_add(ms)));
-        }
-        Err(TimeParseError(input.to_owned()))
+            Self(ms)
+        } else {
+            let duration =
+                humantime::parse_duration(s).map_err(|_| TimeParseError(input.into()))?;
+            let ms =
+                i64::try_from(duration.as_millis()).map_err(|_| TimeParseError(input.into()))?;
+            relative(ms)
+        };
+        parsed
+            .is_representable()
+            .then_some(parsed)
+            .ok_or_else(|| TimeParseError(input.into()))
     }
 }
 

@@ -50,6 +50,25 @@ fn mcp_tools_list_names_in_deterministic_order() {
 }
 
 #[test]
+fn guarded_rpc_requires_its_entity_and_shares_the_remember_guard() {
+    let (_tmp, service) = open_service();
+    let mut params = json!({"statement":"Use port 3000", "scope":"project:api"});
+    let method = hivemind::protocol::REMEMBER_IF_ABSENT_ABOUT;
+    assert!(service.dispatch(method, params.clone()).is_err());
+    assert_eq!(service.store().next_offset(), 0);
+
+    params["if_absent_about"] = json!("config:port");
+    let receipt = service.dispatch("remember", params.clone()).unwrap();
+    let conflict = service.dispatch(method, params).unwrap_err();
+    assert!(
+        conflict
+            .to_string()
+            .contains(receipt["claim"].as_str().unwrap())
+    );
+    assert_eq!(service.store().next_offset(), 1);
+}
+
+#[test]
 fn service_dispatch_remember_recall_show_feedback_changes_since() {
     let (_tmp, service) = open_service();
 

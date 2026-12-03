@@ -301,6 +301,7 @@ fn mcp_stdio_reconnects_after_daemon_restart_and_isolates_actors() {
                     "statement": "MCP reconnects seamlessly across daemon restarts",
                     "kind": "fact",
                     "scope": "project:acme/mcp",
+                    "if_absent_about": "component:daemon",
                     "cites": ["src/mcp.rs:1-10"],
                     "quotes": ["daemon closed the connection"]
                 }
@@ -372,6 +373,7 @@ fn mcp_stdio_reconnects_after_daemon_restart_and_isolates_actors() {
     assert_eq!(show_val["author"]["principal"], "alice");
     assert_eq!(show_val["author"]["agent"], "copilot-cli");
     assert_eq!(show_val["author"]["session"], "sess-mcp-1");
+    assert_eq!(show_val["about"], json!(["component:daemon"]));
     assert_eq!(show_val["provenance"]["citations"][0]["path"], "src/mcp.rs");
 
     // Clean up both the MCP shim and the respawned daemon.
@@ -398,6 +400,8 @@ fn cli_via_daemon_forwards_quotes_cites_and_here_context() {
             "CLI daemon path preserves quotes and conditions",
             "--scope",
             "project:acme/cli",
+            "--if-absent-about",
+            "component:cli",
             "--when",
         ])
         .arg(format!("os={}", std::env::consts::OS))
@@ -416,6 +420,22 @@ fn cli_via_daemon_forwards_quotes_cites_and_here_context() {
     );
     let rem: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     let id = rem["claim"].as_str().unwrap();
+
+    let conflict = Command::new(cli_bin)
+        .arg("--dir")
+        .arg(dir)
+        .args([
+            "remember",
+            "Another agent's proposal",
+            "--scope",
+            "project:acme/cli",
+            "--if-absent-about",
+            "component:cli",
+        ])
+        .output()
+        .unwrap();
+    assert!(!conflict.status.success());
+    assert!(String::from_utf8_lossy(&conflict.stderr).contains(id));
 
     let show_out = Command::new(cli_bin)
         .args(["--dir", dir.to_str().unwrap(), "--json", "show", id])
@@ -444,6 +464,21 @@ fn cli_via_daemon_forwards_quotes_cites_and_here_context() {
     let rec: serde_json::Value = serde_json::from_slice(&rec_out.stdout).unwrap();
     assert_eq!(rec["cards"][0]["id"], id);
     assert_eq!(rec["cards"][0]["applicability"]["state"], "match");
+
+    let timeline = Command::new(cli_bin)
+        .arg("--dir")
+        .arg(dir)
+        .args(["--json", "recall", "--timeline", "--since", "1h"])
+        .output()
+        .unwrap();
+    assert!(
+        timeline.status.success(),
+        "{}",
+        String::from_utf8_lossy(&timeline.stderr)
+    );
+    let timeline: serde_json::Value = serde_json::from_slice(&timeline.stdout).unwrap();
+    assert_eq!(timeline["ranking"], "recorded-at-asc");
+    assert_eq!(timeline["cards"][0]["id"], id);
 
     let backup_dir = tempfile::tempdir().unwrap();
     let backup_target = backup_dir.path().join("snap");

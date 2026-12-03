@@ -231,9 +231,13 @@ impl Interner {
 pub struct State {
     condition_sets: HashMap<BTreeMap<String, String>, Arc<BTreeMap<String, String>>>,
     pub(crate) claims: Vec<ClaimRow>,
-    by_id: HashMap<ClaimId, u32>,
+    // Wall time can move backwards, including in imported or recovered logs.
+    recorded_in_order: bool,
+    // UUID byte order is also hexadecimal prefix order. One index serves both
+    // full IDs and prefix ranges regardless of claim insertion order.
+    by_id: BTreeMap<ClaimId, u32>,
     by_scope: HashMap<Scope, SmallVec<[u32; 1]>>,
-    pub(crate) by_entity: HashMap<Arc<str>, Vec<u32>>,
+    pub(crate) by_entity: HashMap<Arc<str>, SmallVec<[u32; 1]>>,
     pub(crate) edges: Vec<EdgeRow>,
     edges_by_claim: HashMap<ClaimId, Vec<u32>>,
     pub(crate) artifacts: HashMap<BlobHash, ArtifactRow>,
@@ -257,12 +261,24 @@ impl Default for State {
     }
 }
 
+/// Retrieve each requested posting list once, including when a caller repeats a filter.
+fn posting_lists<'a, K: Ord>(
+    keys: &[K],
+    lookup: impl Fn(&K) -> Option<&'a [u32]>,
+) -> SmallVec<[&'a [u32]; 4]> {
+    let mut keys: SmallVec<[&K; 4]> = keys.iter().collect();
+    keys.sort_unstable();
+    keys.dedup();
+    keys.into_iter().filter_map(lookup).collect()
+}
+
 impl State {
     pub fn new(max_terms: usize) -> Self {
         Self {
             condition_sets: HashMap::new(),
             claims: Vec::new(),
-            by_id: HashMap::new(),
+            recorded_in_order: true,
+            by_id: BTreeMap::new(),
             by_scope: HashMap::new(),
             by_entity: HashMap::new(),
             edges: Vec::new(),
@@ -283,6 +299,17 @@ impl State {
         self.by_id.get(id).map(|doc| &self.claims[*doc as usize])
     }
 
+    pub(crate) fn ids_with_prefix(
+        &self,
+        prefix: u128,
+        suffix_bits: usize,
+    ) -> impl Iterator<Item = ClaimId> {
+        let first = prefix << suffix_bits;
+        let last = first | ((1u128 << suffix_bits) - 1);
+        let id = |bits| ClaimId::from_uuid(uuid::Uuid::from_u128(bits));
+        self.by_id.range(id(first)..=id(last)).map(|(id, _)| *id)
+    }
+
     fn row_mut(&mut self, id: &ClaimId) -> Option<&mut ClaimRow> {
         self.by_id
             .get(id)
@@ -290,37 +317,92 @@ impl State {
             .map(|doc| &mut self.claims[doc as usize])
     }
 
+    /// Return a current claim for an exact entity in one scope. Search from recent
+    /// IDs first so a long supersession history is cheap to check.
+    pub(crate) fn active_about_in_scope(&self, entity: &str, scope: &Scope) -> Option<ClaimId> {
+        let entities = self.by_entity.get(entity)?;
+        let scopes = self.by_scope.get(scope)?;
+        let (short, long) = if entities.len() <= scopes.len() {
+            (entities, scopes)
+        } else {
+            (scopes, entities)
+        };
+        short.iter().rev().find_map(|doc| {
+            let row = &self.claims[*doc as usize];
+            (row.status == Status::Active && long.binary_search(doc).is_ok()).then_some(row.id)
+        })
+    }
+
     pub fn claims(&self) -> &[ClaimRow] {
         &self.claims
     }
 
-    pub(crate) fn search_lexical(
+    pub(crate) fn chronological_claims(&self) -> Option<&[ClaimRow]> {
+        self.recorded_in_order.then_some(&self.claims)
+    }
+
+    pub(crate) fn scope_postings(&self, scopes: &[Scope]) -> SmallVec<[&[u32]; 4]> {
+        posting_lists(scopes, |scope| {
+            self.by_scope.get(scope).map(SmallVec::as_slice)
+        })
+    }
+
+    pub(crate) fn search_candidates(
         &self,
         text: &str,
         scopes: &[Scope],
+        about: &[String],
         include_history: bool,
     ) -> Vec<(u32, f32)> {
-        let visible = |doc: u32| {
-            let status = self.claims[doc as usize].status;
-            status != Status::Forgotten && (include_history || status == Status::Active)
+        let search = |lists: &[&[u32]]| {
+            if text.trim().is_empty() {
+                if lists.is_empty() {
+                    return (0..self.claims.len() as u32)
+                        .map(|doc| (doc, 1.0))
+                        .collect();
+                }
+                return lists
+                    .iter()
+                    .flat_map(|docs| docs.iter().map(|&doc| (doc, 1.0)))
+                    .collect();
+            }
+            self.lexical.search_in_docs(text, lists, |doc| {
+                let status = self.claims[doc as usize].status;
+                status != Status::Forgotten && (include_history || status == Status::Active)
+            })
         };
-        if scopes.is_empty() {
-            return self.lexical.search_where(text, visible);
-        }
 
-        // Treat repeated scope filters as one. Each document belongs to one
-        // scope, so the resulting lists can be searched without merging them.
-        let mut scopes: SmallVec<[&Scope; 4]> = scopes.iter().collect();
-        scopes.sort_unstable();
-        scopes.dedup();
-        let lists: SmallVec<[&[u32]; 4]> = scopes
-            .into_iter()
-            .filter_map(|scope| self.by_scope.get(scope).map(SmallVec::as_slice))
-            .collect();
-        if lists.is_empty() {
+        let scope_lists = self.scope_postings(scopes);
+        if !scopes.is_empty() && scope_lists.is_empty() {
             return Vec::new();
         }
-        self.lexical.search_in_docs(text, &lists, visible)
+        if about.is_empty() {
+            return search(&scope_lists);
+        }
+        let entities = posting_lists(about, |key| {
+            self.by_entity.get(key.as_str()).map(SmallVec::as_slice)
+        });
+        if entities.is_empty() {
+            return Vec::new();
+        }
+
+        // Rank from the smaller filter. Recall checks both filters on every
+        // survivor. Scope lists are disjoint; entity lists can overlap.
+        let scope_count = if scopes.is_empty() {
+            self.claims.len()
+        } else {
+            scope_lists.iter().map(|docs| docs.len()).sum()
+        };
+        if entities.iter().map(|docs| docs.len()).sum::<usize>() >= scope_count {
+            return search(&scope_lists);
+        }
+        if entities.len() == 1 {
+            return search(&entities);
+        }
+        let mut docs: Vec<u32> = entities.into_iter().flatten().copied().collect();
+        docs.sort_unstable();
+        docs.dedup();
+        search(&[&docs])
     }
 
     /// Purge projection content for a forgotten claim. Keeps the id/tombstone
@@ -347,10 +429,14 @@ impl State {
         }
 
         // Drop entity postings so forgotten claims cannot be found by entity.
-        let entities: Vec<Arc<str>> = self.row(claim).map(|r| r.about.clone()).unwrap_or_default();
-        for entity in &entities {
-            if let Some(list) = self.by_entity.get_mut(entity) {
-                list.retain(|d| *d != doc);
+        for entity in std::mem::take(&mut self.claims[doc as usize].about) {
+            if let Some(list) = self.by_entity.get_mut(&entity) {
+                if let Ok(index) = list.binary_search(&doc) {
+                    list.remove(index);
+                }
+                if list.is_empty() {
+                    self.by_entity.remove(&entity);
+                }
             }
         }
 
@@ -372,7 +458,6 @@ impl State {
             row.status = Status::Forgotten;
             row.statement_cache.clear();
             row.statement_truncated = false;
-            row.about.clear();
             row.applies_when = Arc::default();
             row.evidence_count = 0;
             row.citations_count = 0;
@@ -691,10 +776,10 @@ impl State {
             .map(|entity| self.intern.intern(entity))
             .collect();
         for entity in &about {
-            self.by_entity
-                .entry(Arc::clone(entity))
-                .or_default()
-                .push(doc);
+            let docs = self.by_entity.entry(Arc::clone(entity)).or_default();
+            if docs.last() != Some(&doc) {
+                docs.push(doc);
+            }
         }
         let scope = self.intern_scope(&data.scope);
         self.by_scope.entry(scope.clone()).or_default().push(doc);
@@ -708,6 +793,10 @@ impl State {
             .map(|s| self.intern.intern(s));
         self.by_id.insert(id, doc);
         let applies_when = self.intern_conditions(&data.applies_when);
+        self.recorded_in_order &= self
+            .claims
+            .last()
+            .is_none_or(|last| last.recorded_at <= event.recorded_at);
         self.claims.push(ClaimRow {
             doc,
             id,

@@ -30,6 +30,8 @@ pub fn hivemind_mcp_tools() -> Vec<ToolDef> {
                     "kind": { "type": "string", "description": "fact, decision, preference, procedure, solution, warning, question, or handoff.", "default": "fact" },
                     "scope": { "type": "string", "description": "Owning scope, such as project:github.com/acme/api." },
                     "about": { "type": "array", "items": { "type": "string" }, "description": "Entity keys the claim is about." },
+                    "if_absent_about": { "type": ["string", "null"], "description": "Create only if the scope has no active claim about this entity." },
+                    "evidence_artifacts": { "type": "array", "items": { "type": "string" }, "description": "Previously stored evidence hashes." },
                     "when": { "type": "array", "items": { "type": "string" }, "description": "Conditions as key=value strings." },
                     "fields": { "type": "array", "items": { "type": "string" }, "description": "Structured fields as key=value." },
                     "supersedes": { "type": "array", "items": { "type": "string" }, "description": "Active claims this one replaces." },
@@ -44,19 +46,21 @@ pub fn hivemind_mcp_tools() -> Vec<ToolDef> {
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "query": { "type": "string", "description": "Error text, identifiers, or a natural-language question." },
+                    "query": { "type": "string", "description": "Optional search text. Omit to browse by entity, scope, or recording time." },
                     "scopes": { "type": "array", "items": { "type": "string" } },
                     "kinds": { "type": "array", "items": { "type": "string" } },
                     "about": { "type": "array", "items": { "type": "string" } },
                     "ctx": { "type": "array", "items": { "type": "string" }, "description": "Context fingerprint as key=value." },
                     "history": { "type": "boolean", "default": false },
+                    "timeline": { "type": "boolean", "default": false, "description": "Include history and return the oldest assertions first." },
+                    "since": { "type": ["string", "null"], "description": "Inclusive UTC recording time or lookback such as 7d." },
+                    "before": { "type": ["string", "null"], "description": "Exclusive UTC recording time or lookback." },
                     "all_contexts": { "type": "boolean", "default": false },
                     "limit": { "type": ["integer", "null"] },
                     "budget": { "type": ["integer", "null"] },
                     "expand_top": { "type": ["integer", "null"] },
                     "min_offset": { "type": ["integer", "null"] }
-                },
-                "required": ["query"]
+                }
             }),
         },
         ToolDef {

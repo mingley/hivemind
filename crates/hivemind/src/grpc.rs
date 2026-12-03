@@ -117,7 +117,12 @@ impl Hivemind for GrpcState {
         };
         let value = service
             .dispatch_with_principal(&inner.method, params, Some(&identity.principal))
-            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+            .map_err(|e| match e.downcast_ref::<hivemind_engine::Error>() {
+                Some(hivemind_engine::Error::EntityExists { .. }) => {
+                    Status::already_exists(e.to_string())
+                }
+                _ => Status::invalid_argument(e.to_string()),
+            })?;
         let json = serde_json::to_string(&value).map_err(|e| Status::internal(e.to_string()))?;
         Ok(Response::new(RpcResponse { json }))
     }
@@ -207,7 +212,7 @@ impl GrpcState {
         self.embedder
             .apply(&store)
             .map_err(|e| Status::internal(e.to_string()))?;
-        let service = Arc::new(Service::new(store));
+        let service = Arc::new(Service::shared(store));
         guard.insert(tenant.to_owned(), service.clone());
         Ok(service)
     }

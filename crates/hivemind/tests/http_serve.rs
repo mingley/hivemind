@@ -224,6 +224,7 @@ async fn health_oauth_metadata_and_rpc() {
                 "statement": "hello from http",
                 "kind": "fact",
                 "scope": "project:acme/api",
+                "about": ["endpoint:hello"],
                 "actor": { "principal": "spoofed-attacker", "human": true }
             }
         }))
@@ -236,6 +237,21 @@ async fn health_oauth_metadata_and_rpc() {
         .as_str()
         .or_else(|| remember_body["id"].as_str())
         .expect("remember receipt must include claim id");
+    let conflict = client
+        .post(format!("http://{addr}/v1/tenants/acme/rpc"))
+        .bearer_auth(&access)
+        .json(&json!({
+            "method": "remember_if_absent_about",
+            "params": {
+                "statement": "second writer", "scope": "project:acme/api",
+                "if_absent_about": "endpoint:hello"
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conflict.status(), 409);
+    assert!(conflict.text().await.unwrap().contains(claim_id));
     let shown = client
         .post(format!("http://{addr}/v1/tenants/acme/rpc"))
         .header("Authorization", format!("Bearer {access}"))
@@ -1319,7 +1335,7 @@ async fn mcp_uses_request_identity_and_binds_sessions() {
         .await
         .unwrap();
     assert!(notified.status().is_success());
-    let req = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"remember","arguments":{"statement":"MCP identity must match the bearer subject","scope":"project:security"}}});
+    let mut req = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"remember","arguments":{"statement":"MCP identity must match the bearer subject","scope":"project:security","cites":["Cargo.toml:1"]}}});
     let denied = client
         .post(&url)
         .bearer_auth(&access)
@@ -1358,6 +1374,39 @@ async fn mcp_uses_request_identity_and_binds_sessions() {
         .await
         .unwrap();
     assert_eq!(detail["author"]["principal"], "bootstrap");
+    let provenance = &detail["provenance"];
+    assert_eq!(provenance["citations"][0]["path"], "Cargo.toml");
+    assert!(provenance["citations"][0]["content_hash"].is_null());
+    assert!(provenance["evidence"].as_array().is_none_or(Vec::is_empty));
+
+    req["id"] = 3.into();
+    req["params"]["arguments"]["evidence_files"] = json!(["build-notes.md"]);
+    let rejected = client
+        .post(&url)
+        .bearer_auth("bootstrap-token")
+        .header("accept", "application/json, text/event-stream")
+        .header("mcp-session-id", &session)
+        .json(&req)
+        .send()
+        .await
+        .unwrap();
+    let response = mcp_result(&rejected.text().await.unwrap());
+    assert!(
+        response["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("local workspace")
+    );
+    for method in ["show", "brief"] {
+        let result = client
+            .post(format!("http://{addr}/v1/tenants/default/rpc"))
+            .bearer_auth("bootstrap-token")
+            .json(&json!({"method":method,"params":{"id":receipt["claim"],"workspace":"."}}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(result.status(), 400, "{method}");
+    }
     serve.abort();
 }
 

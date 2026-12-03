@@ -1,4 +1,64 @@
-# Performance — v0.1.0
+# Performance
+
+## Looking up a known subject or claim
+
+On December 3, 2026, we compared `v0.2.0` (`c187f26`) with the changes on
+`main`. Both release builds used the same 100,000-claim log, 20 project
+scopes and a warm filesystem cache on Linux x86-64 (AMD EPYC 9V74).
+Each reported value is the median p95 of three paired runs, alternating
+which build ran first. Each operation sampled 200 positions spread through
+the log, except scope browsing, which visited all 20 scopes. Subjects matched
+1.04 claims on average. Workloads with common subjects can return many more.
+
+| Operation | v0.2.0 p95 | Main p95 | Speedup |
+|---|---:|---:|---:|
+| Engine, exact subject, compact cards | 2.586 ms | 5.12 µs | 505× |
+| Engine, three search words plus exact subject, compact cards | 7.264 ms | 12.47 µs | 583× |
+| Engine, resolve a unique 24-hex-digit ID prefix | 545 µs | 1.74 µs | 313× |
+| Engine, exact subject, default card expansion | 2.594 ms | 47.60 µs | 54.5× |
+| Engine, browse a whole project, compact cards | 2.991 ms | 0.741 ms | 4.0× |
+| Daemon, exact subject, default card expansion | 2.755 ms | 0.140 ms | 19.6× |
+| Daemon, three search words plus exact subject, default expansion | 7.621 ms | 0.140 ms | 54.3× |
+| Daemon, show full claim by prefix | 0.844 ms | 0.106 ms | 8.0× |
+| Daemon, show full claim by full ID | 0.135 ms | 0.097 ms | 1.4× |
+
+The daemon timings include request encoding, transport over one persistent
+Unix socket and response decoding in Python. Model inference, process startup
+and network calls fall outside these measurements. The replayed process used
+117.1 MiB on v0.2.0 and 115.9 MiB on main.
+
+An exact subject lookup now follows the existing entity or scope postings.
+For selective text queries the engine scores those documents using the same
+corpus-wide BM25 statistics. A sorted ID index resolves prefixes with a range
+lookup. For a full claim, the engine seeks into the checksummed log with an
+anchor every four single-event records. Each index is rebuilt on open from
+the existing log.
+
+The engine comparison froze the scoring clock and checked the complete
+serialized results, including IDs, order and scores. A second fixture
+exercised expanded fields, quotations, long statements and replacement
+history. Daemon comparisons allowed for score decay between runs. Both builds
+returned 35 of 36 expected memories in the top eight on the repository's 24
+offline probes across 12 scenarios. Neither build abstained on the two probes
+where the harness expected an empty answer. These results measure retrieval.
+
+To repeat the engine comparison, seed a fresh directory once and reuse it for
+both builds. Copy `examples/bench.rs` and `examples/bench/lookups.rs` from
+`crates/hivemind-engine` into the corresponding directories of a v0.2.0
+checkout to run the same benchmark there.
+
+```sh
+store=$(mktemp -d)
+cargo run --release --locked -p hivemind-engine --example rss_harness -- --seed-log --dir "$store" 100000
+cargo run --release --locked -p hivemind-engine --example bench -- --lookup-store "$store"
+```
+
+For the socket measurement, start each build's `hivemindd --dir "$store"`
+in turn. Run `python3 scripts/bench-daemon.py "$store"` from another shell
+with the same path. CI also checks the compact exact-subject and ID-prefix
+paths against a 500 µs p95 budget at 100,000 claims.
+
+## v0.1.0 measurements
 
 Measured on 2026-11-16, Linux/x86_64 cloud workspace, release build, no
 embeddings. Claims are synthetic code/debugging memories across 20 project

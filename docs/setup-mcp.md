@@ -250,8 +250,8 @@ outside the sandbox and grant the store path. Prefer the
 
 ### Turn-0 Prompt Hook (`hivemind brief --hook-json`)
 
-To inject top matching, non-untrusted, untruncated project memories on Turn 0
-with zero extra MCP tool round-trips, wire `hivemind brief --here --hook-json`
+To include matching project and global memories in the initial prompt,
+wire `hivemind brief --here --hook-json`
 into `userPromptSubmitted` (`~/.copilot/settings.json` or Claude Code
 `UserPromptSubmit`):
 
@@ -268,6 +268,20 @@ into `userPromptSubmitted` (`~/.copilot/settings.json` or Claude Code
   }
 }
 ```
+
+The hook uses the workspace to infer its project. If a prompt has no matches,
+it can include current, eligible memories from the requested projects when
+they contain at most eight such claims in total. Tainted claims are excluded.
+The default budget is 900 estimated tokens, measured over the complete injected
+text at four characters per token. Use `--budget` to change it. Full claims,
+citations and missing-file snapshots appear as space permits. The hook emits
+no context if even a compact card exceeds the budget. Use `show` with a
+returned ID for the full claim.
+
+Local MCP can hash cited files and attach small file snapshots from your
+checkout. On a shared HTTP, MCP or gRPC service, send citation metadata,
+evidence quotes or uploaded artifact hashes from your client. Run filesystem
+citation checks in your local checkout.
 
 ## Verify from an agent
 

@@ -66,26 +66,35 @@ async fn grpc_hello_and_rpc_with_bearer() {
     let resp = client.hello(hello).await.unwrap().into_inner();
     assert!(resp.json.contains("acme") || resp.json.contains("ok") || !resp.json.is_empty());
 
-    let mut rpc = Request::new(grpc::pb::RpcRequest {
+    let body = grpc::pb::RpcRequest {
         tenant: "acme".into(),
-        method: "remember".into(),
+        method: "remember_if_absent_about".into(),
         params_json: serde_json::json!({
             "statement": "from grpc",
             "kind": "fact",
             "scope": "project:acme/api",
+            "if_absent_about": "endpoint:hello",
             "actor": { "principal": "spoofed" }
         })
         .to_string(),
-    });
-    rpc.metadata_mut().insert(
-        "authorization",
-        MetadataValue::try_from(format!("Bearer {token}")).unwrap(),
-    );
-    let remembered = client.rpc(rpc).await.unwrap().into_inner();
+    };
+    let rpc = || {
+        let mut request = Request::new(body.clone());
+        request.metadata_mut().insert(
+            "authorization",
+            MetadataValue::try_from(format!("Bearer {token}")).unwrap(),
+        );
+        request
+    };
+    let remembered = client.rpc(rpc()).await.unwrap().into_inner();
     assert!(
         remembered.json.contains("offset") || remembered.json.contains("claim"),
         "{}",
         remembered.json
+    );
+    assert_eq!(
+        client.rpc(rpc()).await.unwrap_err().code(),
+        tonic::Code::AlreadyExists
     );
 
     serve.abort();

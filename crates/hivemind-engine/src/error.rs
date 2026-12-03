@@ -23,6 +23,12 @@ pub enum Error {
     NotFound(String),
     #[error("conflict: {0}")]
     Conflict(String),
+    #[error("conflict: {scope} already has active claim {claim} about `{entity}`")]
+    EntityExists {
+        scope: hivemind_core::Scope,
+        entity: String,
+        claim: hivemind_core::ClaimId,
+    },
     #[error("refusing to store a likely secret ({0}); remove it and retry")]
     Secret(&'static str),
     #[error("record of {0} bytes exceeds the log record limit; store large content as an artifact")]

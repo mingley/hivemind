@@ -3,7 +3,13 @@
 //! recall latency, and fsync-acknowledged write latency.
 //!
 //! Run with: `cargo run --release -p hivemind-engine --example bench -- 100000`
+//! Re-run the indexed lookups on one shared synthetic fixture with
+//! `bench --lookup-store DIR` after `rss_harness --seed-log --dir DIR 100000`.
 
+#[path = "bench/lookups.rs"]
+mod lookups;
+
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use hivemind_core::{Actor, ClaimData, ClaimKind, Scope};
@@ -114,10 +120,20 @@ fn report(label: &str, latencies: &mut [Duration]) -> Duration {
 }
 
 fn main() {
-    let n: usize = std::env::args()
-        .nth(1)
-        .and_then(|a| a.parse().ok())
-        .unwrap_or(100_000);
+    let mut args = std::env::args().skip(1);
+    let first = args.next();
+    if first.as_deref() == Some("--lookup-store") {
+        let dir = args.next().expect("--lookup-store requires a fixture path");
+        assert!(
+            Path::new(&dir).join("MANIFEST").is_file(),
+            "missing fixture"
+        );
+        let store = Store::open(dir, Options::default()).unwrap();
+        println!("replay RSS: {:.1} MiB", rss_mb());
+        lookups::run(&store, args.any(|arg| arg == "--check"));
+        return;
+    }
+    let n: usize = first.and_then(|arg| arg.parse().ok()).unwrap_or(100_000);
     assert!(n > 0, "claim count must be positive");
     let mut ids = Vec::new();
     let dir = tempfile::tempdir().expect("temp dir");
@@ -210,6 +226,9 @@ fn main() {
     }
     let show_p95 = report("expand full claim by id", &mut shows);
 
+    let check = std::env::args().any(|arg| arg == "--check");
+    lookups::run(&store, check);
+
     let mut writes = Vec::new();
     for i in 0..200 {
         let (data, _) = claim(&mut rng, &scopes[i % scopes.len()]);
@@ -220,7 +239,7 @@ fn main() {
     let write_p95 = report("write acknowledged after fsync", &mut writes);
     let final_rss = rss_mb();
     println!("rss at end: {final_rss:.1} MB");
-    if std::env::args().any(|arg| arg == "--check") {
+    if check {
         for (name, actual, max_ms) in [
             ("scoped recall", scoped_p95, 50),
             ("global recall", global_p95, 50),

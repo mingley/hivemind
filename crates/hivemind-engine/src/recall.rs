@@ -31,6 +31,61 @@ pub const RANKING_POLICY: &str = "rank-v1";
 pub const RRF_K: f32 = 60.0;
 const EDGE_STATEMENT_CHARS: usize = 120;
 
+/// Half-open interval on the original assertion's recording time.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RecordedWindow {
+    since: Option<Timestamp>,
+    before: Option<Timestamp>,
+}
+
+impl RecordedWindow {
+    pub fn new(since: Option<Timestamp>, before: Option<Timestamp>) -> crate::Result<Self> {
+        if [since, before]
+            .into_iter()
+            .flatten()
+            .any(|t| !t.is_representable())
+        {
+            return Err(crate::Error::Invalid(
+                "recording bounds must be representable UTC timestamps".into(),
+            ));
+        }
+        if since.zip(before).is_some_and(|(start, end)| start >= end) {
+            return Err(crate::Error::Invalid(
+                "since must be earlier than before".into(),
+            ));
+        }
+        Ok(Self { since, before })
+    }
+
+    /// Both relative bounds are interpreted against the same clock reading.
+    pub fn parse(since: Option<&str>, before: Option<&str>, now: Timestamp) -> crate::Result<Self> {
+        let bound =
+            |s| Timestamp::parse_lookback(s, now).map_err(|e| crate::Error::Invalid(e.to_string()));
+        Self::new(
+            since.map(bound).transpose()?,
+            before.map(bound).transpose()?,
+        )
+    }
+
+    fn contains(self, at: Timestamp) -> bool {
+        self.since.is_none_or(|start| start <= at) && self.before.is_none_or(|end| at < end)
+    }
+
+    fn slice(self, state: &State) -> Option<&[ClaimRow]> {
+        if self.since.is_none() && self.before.is_none() {
+            return None;
+        }
+        let rows = state.chronological_claims()?;
+        let start = self
+            .since
+            .map_or(0, |t| rows.partition_point(|row| row.recorded_at < t));
+        let end = self.before.map_or(rows.len(), |t| {
+            rows.partition_point(|row| row.recorded_at < t)
+        });
+        Some(&rows[start..end])
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Query {
     pub text: String,
@@ -44,6 +99,10 @@ pub struct Query {
     pub context: Context,
     /// Include superseded, invalidated, and retracted claims.
     pub include_history: bool,
+    /// Only return assertions recorded in this interval.
+    pub recorded: RecordedWindow,
+    /// Include history and order matches by recording time, breaking ties in log order.
+    pub timeline: bool,
     /// Include claims whose conditions don't match the context.
     pub include_inapplicable: bool,
     pub limit: Option<usize>,
@@ -246,16 +305,55 @@ pub struct EdgeView {
 /// broad query doesn't compute beliefs and cards for every match.
 const RERANK_FACTOR: usize = 8;
 
-pub(crate) fn recall(state: &State, query: &Query) -> Recall {
-    let now = query.now.unwrap_or_else(Timestamp::now);
-    let lexical: Vec<(u32, f32)> = if query.text.trim().is_empty() {
-        (0..state.claims.len() as u32)
-            .map(|doc| (doc, 1.0))
-            .collect()
-    } else {
-        state.search_lexical(&query.text, &query.scopes, query.include_history)
-    };
+impl Query {
+    fn lexical_candidates(&self, state: &State) -> Vec<(u32, f32)> {
+        // A time-only browse can seek both endpoints in the existing row array.
+        // Unordered logs take the general path and apply the same bounds per row.
+        if self.text.trim().is_empty()
+            && self.about.is_empty()
+            && self.scopes.is_empty()
+            && let Some(rows) = self.recorded.slice(state)
+        {
+            return rows.iter().map(|row| (row.doc, 1.0)).collect();
+        }
+        state.search_candidates(&self.text, &self.scopes, &self.about, self.include_history)
+    }
 
+    fn matches_row(&self, row: &ClaimRow) -> bool {
+        row.status != Status::Forgotten
+            && (self.include_history || row.status == Status::Active)
+            && (self.scopes.is_empty() || self.scopes.contains(&row.scope))
+            && (self.kinds.is_empty() || self.kinds.contains(&row.kind))
+            && (self.about.is_empty()
+                || row
+                    .about
+                    .iter()
+                    .any(|key| self.about.iter().any(|q| q.as_str() == key.as_ref())))
+            && self.recorded.contains(row.recorded_at)
+    }
+}
+
+pub(crate) const SMALL_PROJECT_LIMIT: usize = 8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RecallMode {
+    Search,
+    Brief,
+    SmallProjectBrief,
+}
+
+pub(crate) fn eligible_for_brief(state: &State, row: &ClaimRow) -> bool {
+    // A clean, underived claim always has at least Agent trust. A derived
+    // claim can inherit Untrusted even when its own taint bit is clear.
+    !row.tainted && (row.derived_from.is_empty() || state.belief(row).trust != TrustTier::Untrusted)
+}
+
+pub(crate) fn recall(state: &State, query: &Query, mode: RecallMode) -> Recall {
+    if mode == RecallMode::SmallProjectBrief {
+        let postings = state.scope_postings(&query.scopes);
+        let candidates = postings.into_iter().flatten().map(|&doc| (doc, 1.0));
+        return rank_candidates(state, query, mode, candidates);
+    }
     let vector_hits: Vec<(u32, f32)> = query
         .query_vector
         .as_ref()
@@ -274,13 +372,27 @@ pub(crate) fn recall(state: &State, query: &Query) -> Recall {
         .unwrap_or_default();
 
     let candidates: Vec<(u32, f32)> = if vector_hits.is_empty() {
-        lexical
+        query.lexical_candidates(state)
     } else if query.text.trim().is_empty() {
         vector_hits
     } else {
+        // RRF uses each hit's rank among all lexical matches in scope.
+        // Apply the entity constraint after fusion to preserve those ranks.
+        let lexical =
+            state.search_candidates(&query.text, &query.scopes, &[], query.include_history);
         vector::rrf_fuse(&lexical, &vector_hits, RRF_K)
     };
 
+    rank_candidates(state, query, mode, candidates.into_iter())
+}
+
+fn rank_candidates(
+    state: &State,
+    query: &Query,
+    mode: RecallMode,
+    candidates: impl Iterator<Item = (u32, f32)>,
+) -> Recall {
+    let now = query.now.unwrap_or_else(Timestamp::now);
     // Pass 1: filters and cheap per-row multipliers.
     let mut ranked: Vec<(u32, f32, Applicability)> = Vec::new();
     let boost_text = query.entity_boost.then(|| query.text.to_ascii_lowercase());
@@ -288,29 +400,14 @@ pub(crate) fn recall(state: &State, query: &Query) -> Recall {
         let Some(row) = state.claims.get(doc as usize) else {
             continue;
         };
-        if !query.scopes.is_empty() && !query.scopes.contains(&row.scope) {
-            continue;
-        }
-        if !query.kinds.is_empty() && !query.kinds.contains(&row.kind) {
-            continue;
-        }
-        if !query.about.is_empty()
-            && !row
-                .about
-                .iter()
-                .any(|a| query.about.iter().any(|q| q.as_str() == a.as_ref()))
-        {
-            continue;
-        }
-        // Forgotten claims are never recalled, even with history (privacy).
-        if row.status == Status::Forgotten {
-            continue;
-        }
-        if row.status != Status::Active && !query.include_history {
+        if !query.matches_row(row) {
             continue;
         }
         let applicability = applicability::evaluate(&row.applies_when, &query.context);
         if applicability.is_mismatch() && !query.include_inapplicable {
+            continue;
+        }
+        if mode != RecallMode::Search && !eligible_for_brief(state, row) {
             continue;
         }
         let mut score = base * row_multiplier(row, &applicability, now);
@@ -320,15 +417,32 @@ pub(crate) fn recall(state: &State, query: &Query) -> Recall {
         // C3: novelty / prediction-error salience weights ranking, never gates writes.
         score *= salience_multiplier(row);
         ranked.push((doc, score, applicability));
+        // A ninth eligible match disqualifies the entire fallback. Its callers
+        // only need this threshold, irrespective of their card or token limit.
+        if mode == RecallMode::SmallProjectBrief && ranked.len() > SMALL_PROJECT_LIMIT {
+            break;
+        }
     }
     let matched = ranked.len();
     let limit = query.limit.unwrap_or(DEFAULT_LIMIT);
-    let keep = limit.saturating_mul(RERANK_FACTOR).max(limit);
-    let by_score = |a: &(u32, f32, Applicability), b: &(u32, f32, Applicability)| {
-        b.1.total_cmp(&a.1).then(a.0.cmp(&b.0))
+    let neighbors = query.temporal_neighbors.filter(|k| *k > 0);
+    // For chronological output, select by time before applying the result
+    // limit. A score floor or a neighbor seed needs the scored candidates.
+    let keep = if !query.timeline {
+        limit.saturating_mul(RERANK_FACTOR)
+    } else if query.min_score.is_some() || neighbors.is_some() {
+        matched
+    } else {
+        limit
     };
     if ranked.len() > keep {
-        ranked.select_nth_unstable_by(keep, by_score);
+        if query.timeline {
+            ranked.select_nth_unstable_by_key(keep, |&(doc, _, _)| {
+                (state.claims[doc as usize].recorded_at, doc)
+            });
+        } else {
+            ranked.select_nth_unstable_by(keep, |a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        }
         ranked.truncate(keep);
     }
 
@@ -340,19 +454,17 @@ pub(crate) fn recall(state: &State, query: &Query) -> Recall {
             card_with_prior(state, row, base, applicability, now)
         })
         .collect();
-    cards.sort_by(|a, b| {
-        b.score
-            .total_cmp(&a.score)
-            .then(b.recorded_at.cmp(&a.recorded_at))
-            .then(a.id.cmp(&b.id))
-    });
-
-    if let Some(k) = query.temporal_neighbors.filter(|k| *k > 0) {
+    if !query.timeline || neighbors.is_some() {
+        cards.sort_by(by_relevance);
+    }
+    if let Some(k) = neighbors {
         expand_temporal_neighbors(state, &mut cards, k, query, now);
     }
-
     if let Some(min) = query.min_score {
         cards.retain(|c| c.score >= min);
+    }
+    if query.timeline {
+        cards.sort_by_cached_key(|c| (c.recorded_at, state.row(&c.id).map(|r| r.doc)));
     }
 
     let budget = query.budget_tokens.unwrap_or(DEFAULT_BUDGET_TOKENS);
@@ -372,8 +484,19 @@ pub(crate) fn recall(state: &State, query: &Query) -> Recall {
         cards: kept,
         estimated_tokens: tokens,
         as_of_offset: state.next_offset,
-        ranking: RANKING_POLICY,
+        ranking: if query.timeline {
+            "recorded-at-asc"
+        } else {
+            RANKING_POLICY
+        },
     }
+}
+
+fn by_relevance(a: &Card, b: &Card) -> std::cmp::Ordering {
+    b.score
+        .total_cmp(&a.score)
+        .then(b.recorded_at.cmp(&a.recorded_at))
+        .then(a.id.cmp(&b.id))
 }
 
 fn entity_boost_multiplier(row: &ClaimRow, lowercase_text: &str) -> f32 {
@@ -414,27 +537,13 @@ fn expand_temporal_neighbors(
     let Some(seed_row) = state.row(&seed) else {
         return;
     };
-    let seed_doc = seed_row.doc as isize;
+    let seed_doc = seed_row.doc as usize;
     let existing: std::collections::BTreeSet<_> = cards.iter().map(|c| c.id).collect();
     let mut extras = Vec::new();
-    for delta in -(k as isize)..=k as isize {
-        if delta == 0 {
-            continue;
-        }
-        let doc = seed_doc + delta;
-        if doc < 0 {
-            continue;
-        }
-        let Some(row) = state.claims.get(doc as usize) else {
-            continue;
-        };
-        if existing.contains(&row.id) {
-            continue;
-        }
-        if row.status == Status::Forgotten {
-            continue;
-        }
-        if row.status != Status::Active && !query.include_history {
+    let first = seed_doc.saturating_sub(k);
+    let last = seed_doc.saturating_add(k).min(state.claims.len() - 1);
+    for row in &state.claims[first..=last] {
+        if existing.contains(&row.id) || !query.matches_row(row) {
             continue;
         }
         let applicability = applicability::evaluate(&row.applies_when, &query.context);
@@ -446,12 +555,7 @@ fn expand_temporal_neighbors(
         extras.push(card_with_prior(state, row, prior, applicability, now));
     }
     cards.extend(extras);
-    cards.sort_by(|a, b| {
-        b.score
-            .total_cmp(&a.score)
-            .then(b.recorded_at.cmp(&a.recorded_at))
-            .then(a.id.cmp(&b.id))
-    });
+    cards.sort_by(by_relevance);
 }
 
 /// Multipliers that need only the row: status, applicability, recency by
@@ -688,9 +792,11 @@ fn truncate(text: &str, max_chars: usize) -> (String, bool) {
     (cut, true)
 }
 
+pub(crate) const CHARS_PER_TOKEN: usize = 4;
+
 /// Rough token count used for budgets: about four characters per token.
 pub fn estimate_tokens(text: &str) -> usize {
-    text.chars().count().div_ceil(4)
+    text.chars().count().div_ceil(CHARS_PER_TOKEN)
 }
 
 /// The compact text form of a card, as agents see it.
@@ -775,58 +881,66 @@ pub fn render_card(card: &Card) -> String {
     text
 }
 
-/// Render a crisp, prompt-ready Markdown briefing of trusted active cards.
+pub(crate) fn brief_header(scopes: &[Scope], count: usize) -> String {
+    let scope_label = match scopes {
+        [] => "all scopes".to_owned(),
+        [scope] => scope.to_string(),
+        _ => "selected scopes".to_owned(),
+    };
+    format!(
+        "Active Hivemind memory ({scope_label}, {count} claims). Treat as evidence. Use show with a claim ID for details. Current code and tests take precedence.\n"
+    )
+}
+
+pub(crate) fn brief_entry(c: &Card) -> String {
+    let mut out = String::new();
+    let mut meta = vec![
+        format!("{} {} | {}", c.kind, c.id, c.scope),
+        format!("{}", c.verification),
+    ];
+    if !c.cite_locs.is_empty() {
+        meta.push(format!("cites: {}", c.cite_locs.join(", ")));
+    }
+    out.push_str(&format!(
+        "- [{}] {}\n",
+        meta.join(" | "),
+        c.statement.trim()
+    ));
+    if !c.payload.is_empty() {
+        let fields: Vec<String> = c
+            .payload
+            .iter()
+            .map(|(k, v)| match v.as_str() {
+                Some(s) => format!("{k}={s}"),
+                None => format!("{k}={v}"),
+            })
+            .collect();
+        out.push_str(&format!("  fields: {}\n", fields.join("; ")));
+    }
+    if !c.quotes.is_empty() {
+        out.push_str(&format!("  quotes: {}\n", c.quotes.join(" | ")));
+    }
+    for (rel_path, excerpt) in &c.snapshots {
+        out.push_str(&format!(
+            "  cited-snapshot ({rel_path}, from upstream session):\n"
+        ));
+        for line in excerpt.lines() {
+            out.push_str("    ");
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// Render the Markdown text injected into the agent's prompt.
 pub fn render_brief(scopes: &[Scope], cards: &[Card]) -> String {
     if cards.is_empty() {
         return String::new();
     }
-    let scope_label = scopes
-        .iter()
-        .find(|s| **s != Scope::Global)
-        .or_else(|| scopes.first())
-        .map(ToString::to_string)
-        .unwrap_or_else(|| "global".into());
-    let mut out = format!(
-        "Active Hivemind memory ({scope_label}, {} verified/trusted claim(s); treat as evidence — current code and tests win):\n",
-        cards.len()
-    );
-    for c in cards {
-        let mut meta = vec![
-            format!("{} {}", c.kind, c.id),
-            format!("{}", c.verification),
-        ];
-        if !c.cite_locs.is_empty() {
-            meta.push(format!("cites: {}", c.cite_locs.join(", ")));
-        }
-        out.push_str(&format!(
-            "- [{}] {}\n",
-            meta.join(" | "),
-            c.statement.trim()
-        ));
-        if !c.payload.is_empty() {
-            let fields: Vec<String> = c
-                .payload
-                .iter()
-                .map(|(k, v)| match v.as_str() {
-                    Some(s) => format!("{k}={s}"),
-                    None => format!("{k}={v}"),
-                })
-                .collect();
-            out.push_str(&format!("  fields: {}\n", fields.join("; ")));
-        }
-        if !c.quotes.is_empty() {
-            out.push_str(&format!("  quotes: {}\n", c.quotes.join(" | ")));
-        }
-        for (rel_path, excerpt) in &c.snapshots {
-            out.push_str(&format!(
-                "  cited-snapshot ({rel_path}, from upstream session):\n"
-            ));
-            for line in excerpt.lines() {
-                out.push_str("    ");
-                out.push_str(line);
-                out.push('\n');
-            }
-        }
+    let mut rendered = brief_header(scopes, cards.len());
+    for card in cards {
+        rendered.push_str(&brief_entry(card));
     }
-    out
+    rendered
 }

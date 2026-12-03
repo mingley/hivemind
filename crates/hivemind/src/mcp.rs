@@ -161,6 +161,12 @@ pub struct RememberArgs {
     /// Entity keys the claim is about.
     #[serde(default)]
     pub about: Vec<String>,
+    /// Attach this exact entity and create only if no active claim in scope is about it.
+    /// A conflict identifies an existing claim. Use stored evidence_artifacts for file evidence.
+    pub if_absent_about: Option<String>,
+    /// Content hashes of artifacts already stored as evidence.
+    #[serde(default)]
+    pub evidence_artifacts: Vec<String>,
     /// Conditions as "key=value" strings (os=macos, dep:cargo/x=^1).
     #[serde(default)]
     pub when: Vec<String>,
@@ -170,7 +176,7 @@ pub struct RememberArgs {
     /// Code or spec doc citations as "path[:start[-end]][@commit]" (cite relevant spec/ADR docs and source files; Hivemind hashes and snapshots small cited files for cross-repo readers).
     #[serde(default)]
     pub cites: Vec<String>,
-    /// Workspace-relative file paths (e.g. spec docs, schemas) to snapshot durably as artifacts.
+    /// Local MCP only: workspace-relative files to snapshot. On a shared service send quotes or references to already uploaded artifacts.
     #[serde(default)]
     pub evidence_files: Vec<String>,
     /// Short verbatim evidence excerpts (for example an error line or log snippet).
@@ -194,7 +200,8 @@ fn default_kind() -> String {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct RecallArgs {
-    /// Error text, identifiers, or a natural-language question.
+    /// Optional search text. Omit to browse by entity, scope, or recording time.
+    #[serde(default)]
     pub query: String,
     #[serde(default)]
     pub scopes: Vec<String>,
@@ -207,6 +214,13 @@ pub struct RecallArgs {
     pub ctx: Vec<String>,
     #[serde(default)]
     pub history: bool,
+    /// Show matching assertions oldest first, including historical claims.
+    #[serde(default)]
+    pub timeline: bool,
+    /// Inclusive recording time. Accepts a UTC date, timestamp, or lookback such as 7d.
+    pub since: Option<String>,
+    /// Exclusive recording time with the same format as since.
+    pub before: Option<String>,
     #[serde(default)]
     pub all_contexts: bool,
     pub limit: Option<usize>,
@@ -223,7 +237,7 @@ pub struct ShowArgs {
     pub id: String,
     #[serde(default)]
     pub ctx: Vec<String>,
-    /// Optional workspace root path to verify code citations against current files.
+    /// Optional local workspace for verifying citations. Available on local MCP connections.
     #[serde(default)]
     pub workspace: Option<String>,
     pub min_offset: Option<u64>,
@@ -430,12 +444,32 @@ impl HiveMcp {
         ctx: RequestContext<RoleServer>,
         Parameters(args): Parameters<RememberArgs>,
     ) -> Result<CallToolResult, McpError> {
+        if args.if_absent_about.is_some() && !args.evidence_files.is_empty() {
+            return Err(McpError::invalid_params(
+                "for a conditional create, store evidence files with hivemind put and pass their hashes in evidence_artifacts",
+                None,
+            ));
+        }
         let mut cites = parse_citations(&args.cites)?;
-        let ws_root = std::env::var_os("HIVEMIND_WORKSPACE")
-            .map(std::path::PathBuf::from)
-            .or_else(|| std::env::current_dir().ok());
+        let has_workspace = match &self.backend {
+            Backend::Daemon(_) => true,
+            Backend::Local(service) => service.has_local_workspace(),
+        };
+        if !has_workspace && !args.evidence_files.is_empty() {
+            return Err(McpError::invalid_params(
+                "evidence_files requires a local workspace; attach client-provided quotes or uploaded artifacts",
+                None,
+            ));
+        }
+        let ws_root = if has_workspace {
+            std::env::var_os("HIVEMIND_WORKSPACE")
+                .map(std::path::PathBuf::from)
+                .or_else(|| std::env::current_dir().ok())
+        } else {
+            None
+        };
 
-        let mut evidence_artifacts: Vec<String> = Vec::new();
+        let mut evidence_artifacts = args.evidence_artifacts;
         let mut snapshotted_paths = std::collections::BTreeSet::new();
 
         if let Some(root) = &ws_root {
@@ -443,7 +477,8 @@ impl HiveMcp {
                 if citation.content_hash.is_none() {
                     citation.content_hash = hivemind_core::hash_file_citation(root, citation).ok();
                 }
-                if snapshotted_paths.len() < 3
+                if args.if_absent_about.is_none()
+                    && snapshotted_paths.len() < 3
                     && snapshotted_paths.insert(citation.path.clone())
                     && let Some(hash) =
                         self.try_snapshot_repo_file(root, &citation.path, citation, &ctx)
@@ -470,6 +505,7 @@ impl HiveMcp {
             "kind": args.kind,
             "scope": args.scope,
             "about": args.about,
+            "if_absent_about": args.if_absent_about,
             "when": parse_pairs(&args.when)?,
             "fields": parse_pairs(&args.fields)?,
             "cites": cites,
@@ -501,6 +537,9 @@ impl HiveMcp {
             "about": args.about,
             "ctx": parse_pairs(&args.ctx)?,
             "history": args.history,
+            "timeline": args.timeline,
+            "since": args.since,
+            "before": args.before,
             "all_contexts": args.all_contexts,
             "limit": args.limit,
             "budget": args.budget,

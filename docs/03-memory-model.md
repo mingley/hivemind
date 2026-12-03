@@ -159,10 +159,13 @@ need git ancestry checks. These are cheap where the repository is present
 (the client side, or the server in local mode) and impossible elsewhere. The
 protocol must allow **client-side evaluation** of such predicates **[Inf]**.
 
-**Default query semantics:** current record time, valid now, and applicable to
-the caller's context. Audit queries ("what did agents believe on Oct 15 when
-they made decision X?") specify `as_of_record_time`. History queries return
-whole supersession chains.
+On `main`, default recall ranks active matching claims. `--history` includes
+matching earlier revisions. `--timeline` also includes history and orders
+matching assertions by recording time, breaking ties by log order. The
+half-open interval `--since START --before END` filters the time of the
+original assertion. Cards report the lifecycle status as it stands when
+read. Reconstructing everything agents believed at a past log offset is a
+separate design goal.
 
 **Cost control [Inf]:** record time is mandatory and assigned by the log. Valid
 time is an **optional** field asserted by the writer, used as a filter, never

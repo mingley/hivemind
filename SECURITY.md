@@ -13,6 +13,10 @@ assumes and enforces today.
 | Shared HTTP / MCP Streamable / gRPC | Multi-tenant process. Callers present a **bootstrap bearer** or an **OAuth access token**. Write attribution uses the **token subject**, not client-supplied or env principals. |
 | TLS | Process speaks **plaintext** HTTP/gRPC. Production MUST terminate TLS at a reverse proxy (or equivalent) and set `HIVEMIND_REQUIRE_TLS=1`. |
 
+Local clients can read citation files in their workspace. Shared service
+clients send citation metadata, quotes, or artifact hashes. Shared endpoints
+reject requests to open workspace files on the server.
+
 ## Secrets (must be distinct)
 
 | Secret | Env / flag | Role |

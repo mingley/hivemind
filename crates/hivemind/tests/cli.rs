@@ -87,6 +87,12 @@ fn remember_recall_show_and_supersede() {
 
     let history = json(hivemind(dir).args(["recall", "_SSL_CTX_new", "--history"]));
     assert_eq!(history["cards"].as_array().unwrap().len(), 2);
+    let timeline =
+        json(hivemind(dir).args(["recall", "_SSL_CTX_new", "--timeline", "--since", "1h"]));
+    assert_eq!(timeline["cards"][0]["id"], id.as_str());
+    assert_eq!(timeline["cards"][1]["id"], second["claim"]);
+    let early = json(hivemind(dir).args(["recall", "--timeline", "--before", "1970-01-02"]));
+    assert_eq!(early["matched"], 0);
 
     let text = run(hivemind(dir).args(["recall", "_SSL_CTX_new"]));
     assert!(text.contains("| solution | active |"));
@@ -96,6 +102,45 @@ fn remember_recall_show_and_supersede() {
     assert_eq!(stats["claims"], 2);
     assert_eq!(stats["by_status"]["superseded"], 1);
     run(hivemind(dir).arg("verify"));
+}
+
+#[test]
+fn conditional_create_attaches_a_subject_and_existing_evidence() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let file = dir.join("spec.txt");
+    std::fs::write(&file, "The deployment port is 3000.").unwrap();
+    let hash = json(hivemind(dir).arg("put").arg(&file))["hash"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let args = [
+        "remember",
+        "Use port 3000.",
+        "--scope",
+        "project:deploy",
+        "--if-absent-about",
+        "config:port",
+        "--evidence-artifact",
+        &hash,
+    ];
+    let first = json(hivemind(dir).args(args));
+    let id = first["claim"].as_str().unwrap();
+    let detail = json(hivemind(dir).args(["show", id]));
+    assert_eq!(detail["about"], serde_json::json!(["config:port"]));
+    assert_eq!(detail["provenance"]["evidence"][0]["artifact"], hash);
+
+    let conflict = hivemind(dir).args(args).output().unwrap();
+    assert!(!conflict.status.success());
+    assert!(String::from_utf8_lossy(&conflict.stderr).contains(id));
+    let rejected = hivemind(dir)
+        .args(args)
+        .arg("--evidence-file")
+        .arg(&file)
+        .output()
+        .unwrap();
+    assert!(!rejected.status.success());
+    assert_eq!(json(hivemind(dir).arg("stats"))["events"], 2);
 }
 
 #[test]
@@ -195,4 +240,49 @@ fn torn_writes_are_reported_on_open() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("removed 21 bytes"));
     let stats = json(hivemind(tmp.path()).arg("stats"));
     assert_eq!(stats["recoveries"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn hook_infers_scope_without_payload_cwd_and_budgets_the_injected_text() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("store");
+    let workspace = tmp.path().join("editor");
+    std::fs::create_dir(&workspace).unwrap();
+    for (scope, text) in [
+        ("project:editor", "Aurora editor convention"),
+        ("project:unrelated", "Aurora unrelated convention"),
+    ] {
+        run(hivemind(&dir).args(["remember", text, "--scope", scope]));
+    }
+    let expected = json(hivemind(&dir).args([
+        "brief",
+        "aurora",
+        "--scope",
+        "project:editor",
+        "--scope",
+        "global",
+    ]));
+    let budget = expected["estimated_tokens"].as_u64().unwrap().to_string();
+    let output = run(hivemind(&dir).current_dir(&workspace).args([
+        "brief",
+        "--hook-json",
+        "--budget",
+        &budget,
+        "aurora",
+    ]));
+    let hook: serde_json::Value = serde_json::from_str(&output).unwrap();
+    let text = hook["additionalContext"].as_str().unwrap();
+    assert_eq!(text, expected["rendered"].as_str().unwrap());
+    assert!(text.contains("Aurora editor convention"));
+    assert!(!text.contains("unrelated"));
+    assert!(
+        run(hivemind(&dir).current_dir(&workspace).args([
+            "brief",
+            "--hook-json",
+            "--budget",
+            "1",
+            "aurora",
+        ]))
+        .is_empty()
+    );
 }

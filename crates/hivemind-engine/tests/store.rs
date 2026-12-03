@@ -126,6 +126,101 @@ fn recalls_a_fix_by_error_text_only_where_it_applies() {
     );
 }
 
+#[test]
+fn conditional_create_has_one_winner_and_replays_its_receipt_after_reopen() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path(), options()).unwrap();
+    let start = std::sync::Barrier::new(2);
+    let request = Remember {
+        idempotency_key: Some("seed-runbook".into()),
+        ..Remember::new(claim(
+            ClaimKind::Procedure,
+            "Run migrations before deployment.",
+        ))
+    };
+    let entity = "runbook:deploy";
+    let results = std::thread::scope(|threads| {
+        let compete = |name| {
+            start.wait();
+            (
+                name,
+                store.remember_with_guard(&agent(name), request.clone(), Some(entity)),
+            )
+        };
+        ["alice", "bob"]
+            .map(|name| threads.spawn(move || compete(name)))
+            .map(|thread| thread.join().unwrap())
+    });
+    let (winner, first) = results.iter().find(|(_, result)| result.is_ok()).unwrap();
+    let first = first.as_ref().unwrap();
+    let id = first.claim.unwrap();
+    let conflict = results
+        .iter()
+        .find_map(|(_, result)| result.as_ref().err())
+        .unwrap();
+    assert!(matches!(conflict, Error::EntityExists { claim, .. } if *claim == id));
+    assert_eq!(store.next_offset(), 1);
+    assert_eq!(store.get(&id, None).unwrap().about, [entity]);
+    drop(store);
+
+    let store = Store::open(tmp.path(), options()).unwrap();
+    let retry = store
+        .remember_with_guard(&agent(winner), request, Some(entity))
+        .unwrap();
+    assert!(retry.replayed);
+    assert_eq!(
+        (retry.claim, retry.event, retry.offset),
+        (first.claim, first.event, first.offset)
+    );
+    assert_eq!(store.next_offset(), 1);
+}
+
+#[test]
+fn conditional_create_checks_existing_active_subjects_in_the_same_scope() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path(), options()).unwrap();
+    let actor = agent("a");
+    let entity = "component:api";
+    let mut request = Remember::new(claim(ClaimKind::Fact, "Service uses port 3000."));
+    request.data.about = vec![entity.into(), format!(" {entity} ")];
+    request
+        .data
+        .applies_when
+        .insert("os".into(), "linux".into());
+    let original = store
+        .remember(&actor, request.clone())
+        .unwrap()
+        .claim
+        .unwrap();
+    let guarded = |store: &Store, req: Remember| {
+        store.remember_with_guard(&actor, req, Some(" component:\u{200b}api "))
+    };
+    let mut other_scope = request.clone();
+    other_scope.data.scope = Scope::Global;
+    let global = guarded(&store, other_scope).unwrap().claim.unwrap();
+    assert_eq!(store.get(&global, None).unwrap().about, [entity]);
+
+    // Applicability and extra about keys do not weaken the subject guard.
+    request.data.about.clear();
+    request.data.applies_when.clear();
+    assert!(
+        matches!(guarded(&store, request.clone()), Err(Error::EntityExists { claim, .. }) if claim == original)
+    );
+    store
+        .invalidate(&actor, original, None, "retired", None)
+        .unwrap();
+    let replacement = guarded(&store, request.clone()).unwrap().claim.unwrap();
+    store.forget(&actor, replacement, "remove", None).unwrap();
+    drop(store);
+    let store = Store::open(tmp.path(), options()).unwrap();
+    let fresh = guarded(&store, request.clone()).unwrap().claim.unwrap();
+    assert_eq!(store.get(&fresh, None).unwrap().about, [entity]);
+    assert!(matches!(
+        store.remember_with_guard(&actor, request, Some(" \u{200b} ")),
+        Err(Error::Invalid(_))
+    ));
+}
+
 /// Example C: superseding hides the old decision but keeps its history.
 #[test]
 fn supersession_hides_old_claims_but_keeps_history() {
@@ -704,6 +799,92 @@ fn resolves_prefixes_and_streams_events() {
     assert_eq!(events[1].1.body.type_name(), "claim_asserted");
     assert_eq!(store.events(1, 10).unwrap().len(), 1);
     assert!(store.events(2, 10).unwrap().is_empty());
+}
+
+#[test]
+fn prefix_lookup_respects_uuid_ranges_after_lifecycle_changes_and_replay() {
+    use hivemind_core::{ClaimId, EVENT_VERSION, Event, EventBody, EventId};
+    use hivemind_engine::{encode, log::Log};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let author = agent("writer");
+    // Two v7s from the same millisecond only differ near the end. Insert out
+    // of UUID order, with the all-zero/all-one endpoints bracketing them.
+    let ids = [
+        "ffffffffffffffffffffffffffffffff",
+        "019acf88cafe7111a0000000000000ff",
+        "00000000000000000000000000000000",
+        "019acf88cafe7111a00000000000000f",
+    ]
+    .map(|s| s.parse::<ClaimId>().unwrap());
+    drop(Store::open(tmp.path(), options()).unwrap());
+    let (mut log, _) = Log::open(
+        &tmp.path().join("log"),
+        Durability::NoFsync,
+        options().segment_bytes,
+        |_, _| Ok(()),
+    )
+    .unwrap();
+    for id in ids {
+        let event = Event {
+            v: EVENT_VERSION,
+            id: EventId::generate(),
+            recorded_at: Timestamp::now(),
+            actor: author.clone(),
+            idempotency_key: None,
+            body: EventBody::ClaimAsserted {
+                claim: id,
+                supersedes: Vec::new(),
+                data: Box::new(claim(
+                    ClaimKind::Fact,
+                    "a sufficiently long fixture statement",
+                )),
+            },
+        };
+        log.append(&[encode(&event).unwrap()]).unwrap();
+    }
+    drop(log);
+
+    let store = Store::open(tmp.path(), options()).unwrap();
+    store
+        .retract(&author, ids[1], RetractReason::Wrong, "", None, None)
+        .unwrap();
+    store.forget(&author, ids[3], "erase", None).unwrap();
+    let verify = |store: &Store| {
+        let hex = ids.map(|id| id.as_uuid().simple().to_string());
+        for (id, full) in ids.iter().zip(&hex) {
+            assert_eq!(
+                store
+                    .resolve(&id.as_uuid().hyphenated().to_string())
+                    .unwrap(),
+                *id
+            );
+            for length in 4..=32 {
+                let prefix = &full[..length];
+                let input = format!("  clm_{}  ", prefix.to_ascii_uppercase());
+                if hex.iter().filter(|s| s.starts_with(prefix)).count() == 1 {
+                    assert_eq!(store.resolve(&input).unwrap(), *id);
+                } else {
+                    assert!(matches!(store.resolve(&input), Err(Error::Invalid(_))));
+                }
+            }
+        }
+        for missing in [
+            "1000",
+            "eeee",
+            "019acf88cafe7111a000000000000010",
+            &"f".repeat(33),
+        ] {
+            assert!(matches!(store.resolve(missing), Err(Error::NotFound(_))));
+        }
+        for invalid in ["000", "00xz", "evt_ffff"] {
+            assert!(matches!(store.resolve(invalid), Err(Error::Invalid(_))));
+        }
+        assert!(store.get(&ids[3], None).is_none());
+    };
+    verify(&store);
+    drop(store);
+    verify(&Store::open(tmp.path(), options()).unwrap());
 }
 
 #[test]

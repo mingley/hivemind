@@ -752,7 +752,7 @@ impl AppState {
         self.embedder
             .apply(&store)
             .map_err(|e| ApiError::from(anyhow!(e)))?;
-        let service = Arc::new(Service::new(store));
+        let service = Arc::new(Service::shared(store));
         guard.insert(tenant.to_owned(), service.clone());
         Ok(service)
     }
@@ -794,7 +794,10 @@ impl ApiError {
 impl From<anyhow::Error> for ApiError {
     fn from(value: anyhow::Error) -> Self {
         Self {
-            status: StatusCode::BAD_REQUEST,
+            status: match value.downcast_ref::<hivemind_engine::Error>() {
+                Some(hivemind_engine::Error::EntityExists { .. }) => StatusCode::CONFLICT,
+                _ => StatusCode::BAD_REQUEST,
+            },
             message: value.to_string(),
             retry_after_secs: None,
         }

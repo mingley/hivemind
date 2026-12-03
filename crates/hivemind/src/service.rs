@@ -13,11 +13,13 @@ use hivemind_core::{
     Method, Origin, Outcome, RetractReason, Scope, Timestamp, consumption_taints_session,
     session_taint_key,
 };
-use hivemind_engine::{BriefRequest, ChangesFilter, DEFAULT_EXPAND_TOP, Query, Store};
+use hivemind_engine::{
+    BriefRequest, ChangesFilter, DEFAULT_EXPAND_TOP, Query, RecordedWindow, Store,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::protocol::{Hello, PROTOCOL};
+use crate::protocol::{Hello, PROTOCOL, RECALL_BY_TIME, REMEMBER_IF_ABSENT_ABOUT};
 
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct ActorParams {
@@ -40,6 +42,8 @@ pub struct ChangesFilterParams {
 pub struct Service {
     store: Store,
     version: String,
+    // A multi-tenant server has no client-owned checkout to read.
+    local_workspace: bool,
     /// In-process session taint bits keyed by [`session_taint_key`].
     session_taint: Mutex<HashSet<String>>,
 }
@@ -49,8 +53,21 @@ impl Service {
         Self {
             store,
             version: env!("CARGO_PKG_VERSION").to_owned(),
+            local_workspace: true,
             session_taint: Mutex::new(HashSet::new()),
         }
+    }
+
+    /// A tenant store reached through shared HTTP, MCP or gRPC.
+    pub fn shared(store: Store) -> Self {
+        Self {
+            local_workspace: false,
+            ..Self::new(store)
+        }
+    }
+
+    pub(crate) fn has_local_workspace(&self) -> bool {
+        self.local_workspace
     }
 
     pub fn store(&self) -> &Store {
@@ -78,14 +95,25 @@ impl Service {
         params: Value,
         principal: Option<&str>,
     ) -> Result<Value> {
+        if !self.local_workspace
+            && matches!(method, "brief" | "show")
+            && params
+                .get("workspace")
+                .is_some_and(|value| !value.is_null())
+        {
+            return Err(hivemind_engine::Error::Invalid(
+                "workspace paths can only be checked by a local Hivemind client".into(),
+            )
+            .into());
+        }
         let params = match principal {
             Some(p) => force_actor_principal(params, p),
             None => params,
         };
         match method {
             "hello" | "ping" => Ok(serde_json::to_value(self.hello())?),
-            "remember" => self.remember(params),
-            "recall" => self.recall(params),
+            "remember" | REMEMBER_IF_ABSENT_ABOUT => self.remember(method, params),
+            "recall" | RECALL_BY_TIME => self.recall(params),
             "brief" => self.brief(params),
             "show" => self.show(params),
             "retract" => self.retract(params),
@@ -154,8 +182,11 @@ impl Service {
         Ok(())
     }
 
-    fn remember(&self, params: Value) -> Result<Value> {
+    fn remember(&self, method: &str, params: Value) -> Result<Value> {
         let p: RememberParams = serde_json::from_value(params)?;
+        if method == REMEMBER_IF_ABSENT_ABOUT && p.if_absent_about.is_none() {
+            anyhow::bail!("{REMEMBER_IF_ABSENT_ABOUT} requires an if_absent_about entity");
+        }
         let actor = self.actor_from(&p.actor);
         let now = Timestamp::now();
         let mut data = ClaimData::new(p.kind, p.statement, p.scope);
@@ -218,7 +249,9 @@ impl Service {
             req.supersedes = resolve_many(&self.store, &ids)?;
         }
         req.idempotency_key = p.idempotency_key;
-        let receipt = self.store.remember(&actor, req)?;
+        let receipt = self
+            .store
+            .remember_with_guard(&actor, req, p.if_absent_about.as_deref())?;
         crate::obs::record_remember();
         Ok(serde_json::to_value(receipt)?)
     }
@@ -234,6 +267,12 @@ impl Service {
             about: p.about.unwrap_or_default(),
             context: ctx_map(p.ctx.unwrap_or_default()),
             include_history: p.history.unwrap_or(false),
+            timeline: p.timeline,
+            recorded: RecordedWindow::parse(
+                p.since.as_deref(),
+                p.before.as_deref(),
+                Timestamp::now(),
+            )?,
             include_inapplicable: p.all_contexts.unwrap_or(false),
             limit: p.limit,
             budget_tokens: p.budget,
@@ -474,6 +513,7 @@ struct RememberParams {
     kind: ClaimKind,
     scope: Scope,
     about: Option<Vec<String>>,
+    if_absent_about: Option<String>,
     when: Option<Vec<(String, String)>>,
     fields: Option<Vec<(String, String)>>,
     supersedes: Option<Vec<String>>,
@@ -502,12 +542,17 @@ fn default_kind() -> ClaimKind {
 
 #[derive(Debug, Deserialize)]
 struct RecallParams {
+    #[serde(default)]
     query: String,
     scopes: Option<Vec<Scope>>,
     kinds: Option<Vec<ClaimKind>>,
     about: Option<Vec<String>>,
     ctx: Option<Vec<(String, String)>>,
     history: Option<bool>,
+    #[serde(default)]
+    timeline: bool,
+    since: Option<String>,
+    before: Option<String>,
     all_contexts: Option<bool>,
     limit: Option<usize>,
     budget: Option<usize>,

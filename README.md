@@ -90,7 +90,43 @@ Other commands: `brief` (Turn-0 hook briefing), `retract`, `invalidate`,
 `mcp`, and `daemon`. Run `hm --help` for the rest. Agent wiring:
 [docs/setup-mcp.md](docs/setup-mcp.md).
 
+### Share a decision by subject on `main`
+
+Two agents can agree on a subject such as `deploy:billing`. The first command
+creates a decision and tags it with that subject. If another agent has already
+created an active claim for the same subject in this scope, the command
+reports a conflict with the existing claim ID.
+
+```sh
+hm remember "Billing rolls out to staging first" --kind decision \
+  --scope project:billing --if-absent-about deploy:billing
+hm recall --scope project:billing --about deploy:billing
+```
+
+To update the decision, set `CLAIM_ID` to the ID you read and tag the replacement
+with the same subject. A competing update to that revision makes this write
+fail, so the agent can read the winner before deciding what to change.
+
+```sh
+hm remember "Billing now rolls out through a canary" --kind decision \
+  --scope project:billing --about deploy:billing --supersedes "$CLAIM_ID"
+hm recall --scope project:billing --about deploy:billing --timeline --since 7d
+```
+
+`--timeline` includes historical revisions and orders their assertions oldest
+first, with current lifecycle labels. `--since` includes its lower bound and
+`--before` excludes its upper bound. Both accept a UTC date, UTC timestamp or
+lookback duration. For file evidence on a conditional create, store it with
+`hm put` and pass its hash through `--evidence-artifact`. The MCP tools expose
+the same options as `if_absent_about`, `evidence_artifacts`, `timeline`,
+`since`, and `before`. Restart the daemon with the matching build when upgrading.
+
 ## Status and measurements
+
+On `main`, an exact-subject lookup in a warm 100k-claim store took 5.12 µs
+at p95 in the engine. A client asking the local daemon for the same subject
+with the default card expansion took 0.140 ms at p95, down from 2.755 ms on
+v0.2.0. [Workloads, baselines and reproduction](docs/performance.md#looking-up-a-known-subject-or-claim)
 
 Native downloads: [v0.2.0](https://github.com/mingley/hivemind/releases/tag/v0.2.0)
 for Apple Silicon / Intel Macs and Linux x86-64 / ARM64. See the

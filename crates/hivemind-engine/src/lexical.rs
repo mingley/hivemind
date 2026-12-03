@@ -255,12 +255,20 @@ impl LexicalIndex {
             return Vec::new();
         }
         let selected = doc_lists.iter().map(|docs| docs.len()).sum::<usize>();
+        // For one selective filter, store scores by position in its posting
+        // list. A lookup for one file or package then uses space proportional
+        // to that subject, even when a query term occurs across the corpus.
+        let subset = match doc_lists {
+            [docs] if selected <= n / POSTINGS_PER_PROBE => Some(*docs),
+            _ => None,
+        };
         // A rare query can touch fewer documents than the scope contains. In
         // that case look up membership only for hits instead of marking a
         // score slot for each member of the scope.
-        let mark_scope = !doc_lists.is_empty()
+        let mark_scope = subset.is_none()
+            && !doc_lists.is_empty()
             && postings.iter().map(|list| list.len()).sum::<usize>() >= selected;
-        let check_scope = !doc_lists.is_empty() && !mark_scope;
+        let check_scope = subset.is_none() && !doc_lists.is_empty() && !mark_scope;
         let mut scores = if mark_scope {
             let mut scores = vec![-1.0; n];
             for &doc in doc_lists.iter().flat_map(|docs| docs.iter()) {
@@ -268,14 +276,22 @@ impl LexicalIndex {
             }
             scores
         } else {
-            vec![0.0; n]
+            vec![0.0; subset.map_or(n, <[u32]>::len)]
         };
         let mut touched = Vec::new();
         for list in postings {
             let df = list.len() as f32;
             let idf = (1.0 + (n as f32 - df + 0.5) / (df + 0.5)).ln();
-            let mut score_posting = |&(doc, tf): &(u32, u32)| {
-                let slot = &mut scores[doc as usize];
+            let mut score_posting = |&(doc, tf): &(u32, u32), position: Option<usize>| {
+                let index = if let Some(docs) = subset {
+                    let Some(index) = position.or_else(|| docs.binary_search(&doc).ok()) else {
+                        return;
+                    };
+                    index as u32
+                } else {
+                    doc
+                };
+                let slot = &mut scores[index as usize];
                 if *slot < 0.0 {
                     return;
                 }
@@ -288,7 +304,7 @@ impl LexicalIndex {
                         *slot = -1.0;
                         return;
                     }
-                    touched.push(doc);
+                    touched.push(index);
                 }
                 let tf = tf as f32;
                 let len = self.doc_len[doc as usize] as f32;
@@ -296,19 +312,24 @@ impl LexicalIndex {
                 *slot += score;
             };
             if selected != 0 && selected <= list.len() / POSTINGS_PER_PROBE {
-                for &doc in doc_lists.iter().flat_map(|docs| docs.iter()) {
+                for (i, &doc) in doc_lists.iter().flat_map(|docs| docs.iter()).enumerate() {
                     if let Ok(at) = list.binary_search_by_key(&doc, |&(doc, _)| doc) {
-                        score_posting(&list[at]);
+                        score_posting(&list[at], Some(i));
                     }
                 }
             } else {
-                list.iter().for_each(score_posting);
+                list.iter().for_each(|posting| score_posting(posting, None));
             }
         }
         touched.sort_unstable();
         touched
             .into_iter()
-            .map(|doc| (doc, scores[doc as usize]))
+            .map(|i| {
+                (
+                    subset.map_or(i, |docs| docs[i as usize]),
+                    scores[i as usize],
+                )
+            })
             .collect()
     }
 }
@@ -365,6 +386,13 @@ mod tests {
             index
                 .search_in_docs("code199", docs, |_| unreachable!())
                 .is_empty()
+        );
+
+        let narrow: &[u32] = &[7, 91, 200];
+        let mixed = "linker code200 code199";
+        assert_eq!(
+            index.search_in_docs(mixed, &[narrow], |doc| doc != 91),
+            index.search_where(mixed, |doc| narrow.contains(&doc) && doc != 91)
         );
     }
 

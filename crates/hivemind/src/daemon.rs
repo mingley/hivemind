@@ -398,6 +398,12 @@ fn write_response(writer: &mut UnixStream, resp: &Response) -> Result<()> {
 }
 
 fn classify(err: &anyhow::Error) -> &'static str {
+    if matches!(
+        err.downcast_ref::<hivemind_engine::Error>(),
+        Some(hivemind_engine::Error::EntityExists { .. })
+    ) {
+        return "conflict";
+    }
     let msg = format!("{err:#}");
     if msg.contains("not found") {
         "not_found"

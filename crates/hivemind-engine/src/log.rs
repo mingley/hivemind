@@ -95,10 +95,12 @@ pub struct Recovery {
     pub created: bool,
 }
 
-// (first event offset, segment base, record byte position), every ~128 events.
+// (first event offset, segment base, record byte position). For single-event
+// writes, four events per anchor costs six bytes/event and bounds a point read
+// to four checksummed records.
 // Rebuilt during validated replay; never changes the persistent format.
 type SeekAnchor = (u64, u64, u64);
-const SEEK_STRIDE: u64 = 128;
+const SEEK_STRIDE: u64 = 4;
 
 #[derive(Debug)]
 pub struct Log {
@@ -728,14 +730,15 @@ struct SegmentReader {
 
 impl SegmentReader {
     fn open(path: &Path, base: u64) -> Result<Self> {
-        let file = File::open(path)?;
+        let mut file = File::open(path)?;
         let file_len = file.metadata()?.len();
-        let mut reader = BufReader::with_capacity(1 << 16, file);
         if file_len < SEGMENT_HEADER_LEN {
             return Err(Error::corruption(path, 0, "segment header is truncated"));
         }
         let mut header = [0u8; SEGMENT_HEADER_LEN as usize];
-        reader.read_exact(&mut header)?;
+        // A point read will seek to its anchor immediately after this header.
+        // Buffer the records once the header check has finished.
+        file.read_exact(&mut header)?;
         if header[0..8] != SEGMENT_MAGIC {
             return Err(Error::corruption(path, 0, "not a hivemind log segment"));
         }
@@ -761,7 +764,7 @@ impl SegmentReader {
             ));
         }
         Ok(Self {
-            reader,
+            reader: BufReader::with_capacity(1 << 16, file),
             file_len,
             pos: SEGMENT_HEADER_LEN,
             next_offset: base,
