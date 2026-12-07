@@ -9,6 +9,7 @@ service Hivemind {
   rpc Hello(HelloRequest) returns (HelloResponse);
   rpc Rpc(RpcRequest) returns (RpcResponse);
   rpc ChangesSince(ChangesSinceRequest) returns (ChangesSinceResponse);
+  rpc WatchChanges(WatchChangesRequest) returns (WatchChangesResponse);
 }
 
 message HelloRequest {
@@ -36,5 +37,24 @@ message ChangesSinceRequest {
 }
 
 message ChangesSinceResponse {
+  string json = 1;
+}
+
+message WatchChangesRequest {
+  string tenant = 1;
+  uint64 from = 2;       // Inclusive next event offset from the previous page.
+  uint32 limit = 3;      // Zero selects the default 100. Maximum 256.
+  uint32 wait_ms = 4;    // Zero returns immediately. Maximum 20000.
+  string store_id = 5;   // Set to the store_id of the cursor being resumed.
+  // An empty list leaves that filter unrestricted.
+  repeated string scopes = 6;
+  repeated string kinds = 7;
+  repeated string claims = 8;
+  string session = 9;    // Attribute the read to this session of the authenticated caller.
+}
+
+message WatchChangesResponse {
+  // Same page returned by the HTTP API, including events, next_offset,
+  // head_offset and store_id. Resume at next_offset.
   string json = 1;
 }

@@ -23,6 +23,8 @@ use hivemind_core::{
 };
 use parking_lot::{Condvar, Mutex, ReentrantMutex, RwLock};
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "async-notify")]
+use tokio::sync::watch;
 
 use crate::blob::BlobStore;
 use crate::codec::{self, EventCodec};
@@ -46,6 +48,10 @@ const MAX_SIMILAR: usize = 3;
 const MAX_NOTE_CHARS: usize = 2_000;
 const MAX_KEY_CHARS: usize = 200;
 const MAX_PRINCIPAL_CHARS: usize = 200;
+/// Maximum number of matching events returned by a bounded change page.
+pub const CHANGE_PAGE_MAX_EVENTS: usize = 256;
+const CHANGE_PAGE_SCAN_EVENTS: usize = 1024;
+const CHANGE_PAGE_SCAN_BYTES: usize = 1024 * 1024;
 
 pub const DEFAULT_MAX_CLAIMS: usize = 100_000;
 
@@ -216,7 +222,7 @@ pub struct VerifyReport {
     pub problems: Vec<String>,
 }
 
-/// Filters for [`Store::changes_since`]. Empty fields match everything.
+/// Filters for the change feed. Absent fields impose no restriction.
 #[derive(Clone, Debug, Default)]
 pub struct ChangesFilter {
     pub scopes: Option<Vec<Scope>>,
@@ -250,6 +256,17 @@ impl ChangesFilter {
     }
 }
 
+/// A page from one applied log view. Resume from `next_offset`, even if
+/// no events matched the filter.
+#[derive(Clone, Debug)]
+pub struct ChangePage {
+    pub events: Vec<(u64, Event)>,
+    /// The first unscanned offset, or the supplied cursor if it is ahead of the store.
+    pub next_offset: u64,
+    /// The exclusive applied head when this scan started.
+    pub head_offset: u64,
+}
+
 impl VerifyReport {
     pub fn is_ok(&self) -> bool {
         self.problems.is_empty()
@@ -266,6 +283,8 @@ pub struct Store {
     // append and state update. Readers can take this view during the next fsync.
     applied_log: Mutex<LogView>,
     applied_changed: Condvar,
+    #[cfg(feature = "async-notify")]
+    applied_offsets: watch::Sender<u64>,
     state: RwLock<State>,
     blobs: BlobStore,
     recovery: Recovery,
@@ -365,6 +384,8 @@ impl Store {
             manifest,
             applied_log: Mutex::new(log.view()),
             applied_changed: Condvar::new(),
+            #[cfg(feature = "async-notify")]
+            applied_offsets: watch::Sender::new(log.next_offset()),
             log: Mutex::new(log),
             state: RwLock::new(state),
             blobs,
@@ -1157,6 +1178,8 @@ impl Store {
             *self.applied_log.lock() = log.view();
         }
         self.applied_changed.notify_all();
+        #[cfg(feature = "async-notify")]
+        self.applied_offsets.send_replace(log.next_offset());
         Ok(Some(Receipt {
             event: event.id,
             offset,
@@ -1251,7 +1274,7 @@ impl Store {
         {
             query.query_vector = Some(embedder.embed(&query.text));
         }
-        recall::recall(&self.state.read(), &query, mode)
+        recall::recall(&self.state.read(), &query, mode, &self.manifest.store_id)
     }
 
     pub fn recall(&self, query: &Query) -> Recall {
@@ -1382,7 +1405,7 @@ impl Store {
                 state.row(&card.id).is_some_and(|row| {
                     row.status == Status::Active
                         && row.scope == card.scope
-                        && recall::eligible_for_brief(&state, row)
+                        && !state.read_taints_session(row)
                 })
             });
         }
@@ -1394,6 +1417,7 @@ impl Store {
             matched,
             cards: kept,
             estimated_tokens: recall::estimate_tokens(&rendered),
+            store_id: base.store_id,
             as_of_offset: base.as_of_offset,
             rendered,
         }
@@ -1509,6 +1533,59 @@ impl Store {
         self.state.read().artifacts.get(hash).cloned()
     }
 
+    /// Whether reading this raw feed page exposes external or tainted memory.
+    /// A concurrently erased reference can no longer establish a clean origin.
+    pub fn events_taint_session(&self, events: &[(u64, Event)]) -> bool {
+        let state = self.state.read();
+        let claim_taints = |id: &ClaimId| {
+            state
+                .row(id)
+                .is_none_or(|row| row.status == Status::Forgotten || state.read_taints_session(row))
+        };
+        let evidence_taints = |evidence: &[EvidenceRef]| {
+            evidence.iter().any(|item| match item {
+                EvidenceRef::Claim(id) => claim_taints(id),
+                EvidenceRef::Artifact(hash) => state
+                    .artifacts
+                    .get(hash)
+                    .is_none_or(|artifact| artifact.origin == Origin::External),
+                EvidenceRef::Quote(_) | EvidenceRef::Url(_) => false,
+            })
+        };
+        events.iter().any(|(_, event)| match &event.body {
+            EventBody::ClaimAsserted {
+                claim,
+                supersedes,
+                data,
+            } => {
+                data.provenance.origin == Origin::External
+                    || claim_taints(claim)
+                    || data.provenance.derived_from.iter().any(claim_taints)
+                    || supersedes.iter().any(claim_taints)
+                    || evidence_taints(&data.provenance.evidence)
+            }
+            EventBody::ClaimInvalidated { claim, .. } | EventBody::ClaimForgotten { claim, .. } => {
+                claim_taints(claim)
+            }
+            EventBody::ClaimRetracted {
+                claim,
+                corrected_by,
+                ..
+            } => claim_taints(claim) || corrected_by.as_ref().is_some_and(claim_taints),
+            EventBody::EdgeAdded {
+                from, to, evidence, ..
+            } => claim_taints(from) || claim_taints(to) || evidence_taints(evidence),
+            EventBody::FeedbackRecorded {
+                claim, evidence, ..
+            } => claim_taints(claim) || evidence_taints(evidence),
+            EventBody::ArtifactStored { origin, .. } => *origin == Origin::External,
+            EventBody::Recovered { .. }
+            | EventBody::LeaseAcquired { .. }
+            | EventBody::LeaseRenewed { .. }
+            | EventBody::LeaseReleased { .. } => false,
+        })
+    }
+
     /// Events from offset `from`, in order: the change feed. Pass the offset
     /// after the last event you saw as the next cursor.
     pub fn events(&self, from: u64, limit: usize) -> Result<Vec<(u64, Event)>> {
@@ -1522,19 +1599,88 @@ impl Store {
         limit: usize,
         filter: &ChangesFilter,
     ) -> Result<Vec<(u64, Event)>> {
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
-        let view = self.applied_log.lock().clone();
-        let mut out = Vec::new();
+        Ok(self.changes_since_page(from, limit, filter)?.events)
+    }
+
+    /// Polling version of [`Store::changes_since`] with its precise resume cursor
+    /// and captured head. Scans until `limit` matches or the captured head.
+    pub fn changes_since_page(
+        &self,
+        from: u64,
+        limit: usize,
+        filter: &ChangesFilter,
+    ) -> Result<ChangePage> {
+        self.scan_change_page(from, limit, filter, usize::MAX, usize::MAX)
+    }
+
+    /// Read a bounded page suitable for a long-lived cursor. A selective filter
+    /// may produce an empty page with `next_offset < head_offset`. Continue
+    /// from that cursor until it reaches the head before waiting for a commit.
+    pub fn change_page(
+        &self,
+        from: u64,
+        limit: usize,
+        filter: &ChangesFilter,
+    ) -> Result<ChangePage> {
+        self.scan_change_page(
+            from,
+            limit.min(CHANGE_PAGE_MAX_EVENTS),
+            filter,
+            CHANGE_PAGE_SCAN_EVENTS,
+            CHANGE_PAGE_SCAN_BYTES,
+        )
+    }
+
+    fn scan_change_page(
+        &self,
+        from: u64,
+        limit: usize,
+        filter: &ChangesFilter,
+        scan_limit: usize,
+        byte_limit: usize,
+    ) -> Result<ChangePage> {
+        let (view, mut page) = {
+            let applied = self.applied_log.lock();
+            let page = ChangePage {
+                events: Vec::new(),
+                next_offset: from,
+                head_offset: applied.end(),
+            };
+            if limit == 0 || from >= page.head_offset {
+                return Ok(page);
+            }
+            (applied.clone(), page)
+        };
+        let mut scanned = 0;
+        let mut scanned_bytes = 0_usize;
         view.scan(from, |offset, bytes| {
+            let total_bytes = scanned_bytes.saturating_add(bytes.len());
+            // A single legal event can exceed the byte budget. Read it alone so
+            // the cursor can always make progress.
+            if scanned > 0 && total_bytes > byte_limit {
+                return Ok(false);
+            }
             let event = codec::decode(offset, bytes)?;
             if filter.matches(self, &event) {
-                out.push((offset, event));
+                page.events.push((offset, event));
             }
-            Ok(out.len() < limit)
+            page.next_offset = offset + 1;
+            scanned += 1;
+            scanned_bytes = total_bytes;
+            Ok(page.next_offset < page.head_offset
+                && page.events.len() < limit
+                && scanned < scan_limit
+                && scanned_bytes < byte_limit)
         })?;
-        Ok(out)
+        Ok(page)
+    }
+
+    /// Subscribe to the exclusive applied log head. Notifications can coalesce,
+    /// so keep a separate resume cursor and read the committed events from disk.
+    /// Copy the receiver's value before doing other work to release its borrow.
+    #[cfg(feature = "async-notify")]
+    pub fn subscribe_offsets(&self) -> watch::Receiver<u64> {
+        self.applied_offsets.subscribe()
     }
 
     /// Blocks until projections have applied through `min_offset`, or until

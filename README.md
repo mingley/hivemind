@@ -7,10 +7,10 @@ hivemind lets many agents (Claude Code, Copilot, Codex, Cursor, custom agents)
 preserve, share, update, and retrieve what they learn across sessions,
 projects, and machines. The goal is **better agent outcomes per unit of compute
 and tokens**, with enough provenance that agents can verify what they
-retrieve. It runs as a lean local daemon on a laptop and is designed to grow
-into a shared service.
+retrieve. It runs locally on a laptop or as an authenticated shared server.
+Workers can [follow preferences, decisions and handoffs as they change](#follow-a-teammates-updates-on-main).
 
-> **Status (2026-11-16):** M0–M6 are built and tested (engine, daemon/MCP,
+> **Foundation milestones (2026-11-16):** M0–M6 are built and tested (engine, daemon/MCP,
 > `hivebench`, citations/leases/import-export, hybrid retrieval, shared HTTP +
 > MCP Streamable HTTP + OAuth 2.1 + gRPC, tenant partitions, sync queue/cursor,
 > segment backup, projection snapshots, mmap lexical segments, LSH ANN,
@@ -120,6 +120,31 @@ lookback duration. For file evidence on a conditional create, store it with
 `hm put` and pass its hash through `--evidence-artifact`. The MCP tools expose
 the same options as `if_absent_about`, `evidence_artifacts`, `timeline`,
 `since`, and `before`. Restart the daemon with the matching build when upgrading.
+
+## Follow a teammate's updates on `main`
+
+In one terminal, start a worker watching the project's shared preferences.
+The CLI starts the local daemon if needed and prints each change as a JSON line.
+
+```sh
+hivemind watch --scope project:demo --kind preference
+```
+
+From a second terminal, record a preference. The first worker receives it as
+soon as the daemon commits the write. A worker that was offline can read from
+its saved offset. A fresh watch starts at the current end of the log.
+
+```sh
+hivemind remember "Use UTC for scheduled jobs" --kind preference --scope project:demo
+```
+
+To run a shared server with persistent credentials, use
+`hivemind serve --managed-credentials --root ./hive-server`. Workers can use
+the same `watch` command with `--remote https://memory.example --tenant default`
+and their machine OAuth credentials. MCP clients call `watch_changes`.
+See the [server setup](docs/operations.md#starting-with-managed-credentials),
+[cursor contract](docs/operations.md#watching-durable-changes), and
+[coordination goals](docs/01-problem-and-goals.md#coordination-and-agent-outcome-targets).
 
 ## Status and measurements
 

@@ -1,5 +1,81 @@
 # Performance
 
+## Live update delivery
+
+The release benchmark starts a daemon or an authenticated shared server, arms
+independent workers on the same project and claim kind, then writes a claim
+with fsync enabled. For each write it compares the event ID and offset at
+every worker with the writer's receipt. **Last worker** is the time from
+sending the write until the client has decoded the matching event on every
+connection. Each case uses 100 writes after warm-up. The harness also tests
+catch-up in one-event pages after a disconnect and rejected cross-tenant HTTP
+access. A failed delivery fails the run.
+
+```sh
+cargo build --release --locked -p hivemind
+python3 scripts/bench-watch.py --subscribers 1 8 64 --rounds 100 --idle-seconds 10
+python3 scripts/bench-watch.py --transport http --subscribers 256 --rounds 100 --idle-seconds 10
+cargo run --release --locked -p hivemind-engine --example rss_harness -- --seed-log --dir /tmp/hive-seed 100000
+python3 scripts/bench-watch.py --seed-store /tmp/hive-seed --subscribers 64 --rounds 100 --idle-seconds 10
+```
+
+Tests run over Unix sockets and loopback HTTP/1.1 on Linux x86-64 (AMD EPYC
+9V74, 4 vCPU quota, overlayfs). Each worker holds a connection. HTTP uses
+machine OAuth and four Tokio workers. The harness disables its own server's
+per-principal rate limit because all simulated workers use one credential.
+The 100k fixture runs on a copy with extra admission capacity for the test
+writes. Idle CPU is the percentage of one core over the sampling window.
+Off-host transport adds network latency.
+
+| Store before the test | Workers | Transport | Last worker p50 | Last worker p95 | Last worker p99 |
+|---|---:|---|---:|---:|---:|
+| Fresh | 64 | Unix | 2.57 ms | 5.72 ms | 9.44 ms |
+| Fresh | 64 | HTTP | 4.27 ms | 6.68 ms | 8.26 ms |
+| Fresh | 256 | HTTP | 13.75 ms | 20.82 ms | 36.35 ms |
+| 100k claims | 64 | Unix | 3.73 ms | 6.95 ms | 29.41 ms |
+| 100k claims | 64 | HTTP | 5.23 ms | 8.32 ms | 9.51 ms |
+
+Across the nine cases (1, 8, 64 and 256 workers), all 53,000 expected
+deliveries matched their receipts. At 100k claims with 64 workers, p95 time
+from decoding the writer's receipt to decoding a worker's copy was 1.15 ms
+over Unix and 1.48 ms over HTTP. A worker can see an event before the writer
+has finished reading its receipt.
+
+After ten idle seconds with 64 workers connected to the 100k store, the
+Unix daemon used 123.13 MiB RSS (+1.92 MiB over baseline) and 3 threads.
+The HTTP server used 129.46 MiB (+2.96 MiB) and 5 threads. Idle CPU was
+0.4% of one core for Unix and zero ticks for HTTP at 10 ms sampling granularity.
+The runtime uses additional blocking workers while it reads the log or writes
+to storage. The 256-connection HTTP case used 20.54 MiB on a fresh store.
+
+Repeating the fresh 64-worker case three times produced last-worker p95s
+of 3.28–5.72 ms on Unix and 5.81–10.88 ms on HTTP. Each run delivered all
+6,400 events. These cases use one writer and measure the time to reach
+subscribers. The roadmap includes concurrent writers and off-host workers.
+
+### Short-lived local clients
+
+The first watch implementation retained the previous daemon's thread per
+connection and 50 ms accept-loop sleep. The shipped daemon waits for socket
+readiness and services idle connections on one shared asynchronous runtime.
+With 64 connected workers, the initial implementation held 67 idle threads.
+The shipped daemon held three.
+
+In a separate run a fresh CLI process performed each write while subscribers
+were already waiting. The daemon stayed up and the OS cache was warm.
+We alternated the two implementations and varied request timing across the
+old 50 ms accept interval. The baseline here is the implementation measured
+during this change. Both versions supported the same watch protocol.
+
+| Operation at p95, 100 writes per case | Initial implementation | Async daemon |
+|---|---:|---:|
+| New `remember` process to one waiting worker | 51.58 ms | 9.05 ms |
+| New `remember` process to the last of 64 waiting workers | 79.61 ms | 20.97 ms |
+| New `watch --once` process to catch up to a write, with 64 other workers | 72.48 ms | 9.85 ms |
+
+Run the same client workload with
+`python3 scripts/bench-watch.py --cold-cli --transport unix --subscribers 1 64 --rounds 100`.
+
 ## Looking up a known subject or claim
 
 On December 3, 2026, we compared `v0.2.0` (`c187f26`) with the changes on

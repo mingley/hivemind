@@ -3,6 +3,9 @@
 //! Prefers a running `hivemindd` when present; otherwise opens the store
 //! directly. `hivemind mcp` is the stdio MCP shim (M1).
 
+mod server_credentials;
+mod watch_cli;
+
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -99,6 +102,8 @@ enum Command {
     },
     /// Print events from the log as JSON lines (the change feed).
     Log(LogArgs),
+    /// Stream new changes as JSON lines. With --json, emit pages with resumable cursors.
+    Watch(watch_cli::WatchArgs),
     /// Print store statistics.
     Stats,
     /// Re-read the log and every blob, checking checksums and references.
@@ -137,15 +142,33 @@ struct ServeArgs {
     /// HTTP listen address (also serves MCP Streamable HTTP at `/mcp`).
     #[arg(long, default_value = "127.0.0.1:8787")]
     listen: String,
+    /// Create or reuse private server credentials at <root>/server-credentials.json.
+    #[arg(long, conflicts_with_all = ["token", "oauth_client_secret", "signing_key"])]
+    managed_credentials: bool,
     /// Bootstrap / admin bearer (must differ from client secret and signing key).
-    #[arg(long, env = "HIVEMIND_TOKEN")]
-    token: String,
+    #[arg(
+        long,
+        env = "HIVEMIND_TOKEN",
+        hide_env_values = true,
+        required_unless_present = "managed_credentials"
+    )]
+    token: Option<String>,
     /// OAuth confidential client secret (must differ from bootstrap and signing key).
-    #[arg(long, env = "HIVEMIND_OAUTH_CLIENT_SECRET")]
-    oauth_client_secret: String,
+    #[arg(
+        long,
+        env = "HIVEMIND_OAUTH_CLIENT_SECRET",
+        hide_env_values = true,
+        required_unless_present = "managed_credentials"
+    )]
+    oauth_client_secret: Option<String>,
     /// HMAC signing key for access tokens (must differ from bootstrap and client secret).
-    #[arg(long, env = "HIVEMIND_SIGNING_KEY")]
-    signing_key: String,
+    #[arg(
+        long,
+        env = "HIVEMIND_SIGNING_KEY",
+        hide_env_values = true,
+        required_unless_present = "managed_credentials"
+    )]
+    signing_key: Option<String>,
     /// Tenant partition backing `/mcp`.
     #[arg(long, default_value = "default", env = "HIVEMIND_DEFAULT_TENANT")]
     default_tenant: String,
@@ -580,6 +603,9 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<()> {
+    if let Command::Watch(args) = &cli.command {
+        return watch_cli::run(cli.dir.as_deref(), args, cli.json, &actor(&cli));
+    }
     let dir = match &cli.dir {
         Some(dir) => dir.clone(),
         None => default_dir()?,
@@ -628,13 +654,30 @@ fn run(cli: Cli) -> Result<()> {
             let require_tls = args.require_tls || env_flag_true("HIVEMIND_REQUIRE_TLS");
             let disable_dcr =
                 !args.enable_dcr || args.disable_dcr || env_flag_true("HIVEMIND_DISABLE_DCR");
+            let credentials = if args.managed_credentials {
+                let credentials = server_credentials::load_or_create(&root)?;
+                eprintln!(
+                    "Using managed credentials from {}",
+                    root.join(server_credentials::FILE_NAME).display()
+                );
+                credentials
+            } else {
+                server_credentials::Credentials {
+                    bootstrap_token: args.token.clone().context("missing --token")?,
+                    oauth_client_secret: args
+                        .oauth_client_secret
+                        .clone()
+                        .context("missing --oauth-client-secret")?,
+                    signing_key: args.signing_key.clone().context("missing --signing-key")?,
+                }
+            };
             return rt.block_on(hivemind::http::serve(hivemind::http::ServeArgs {
                 tenant_access_path: args.tenant_access_path.clone(),
                 root,
                 listen,
-                token: args.token.clone(),
-                oauth_client_secret: args.oauth_client_secret.clone(),
-                signing_key: args.signing_key.clone(),
+                token: credentials.bootstrap_token,
+                oauth_client_secret: credentials.oauth_client_secret,
+                signing_key: credentials.signing_key,
                 no_fsync: args.no_fsync || cli.no_fsync,
                 default_tenant: args.default_tenant.clone(),
                 public_base: args.public_base.clone(),
@@ -951,7 +994,11 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
         Command::DebugWriteLoop { count } => debug_write_loop(store, &actor, count),
-        Command::Mcp { .. } | Command::Daemon(_) | Command::Serve(_) | Command::Backup(_) => {
+        Command::Mcp { .. }
+        | Command::Daemon(_)
+        | Command::Serve(_)
+        | Command::Backup(_)
+        | Command::Watch(_) => {
             unreachable!("handled before opening store")
         }
     }
@@ -964,12 +1011,7 @@ fn run_via_daemon(
     out: Output,
 ) -> Result<()> {
     use serde_json::json;
-    let actor_params = json!({
-        "principal": actor.principal,
-        "agent": actor.agent,
-        "session": actor.session,
-        "human": matches!(actor.kind, ActorKind::Human),
-    });
+    let actor_params = actor_params(&actor);
     match &cli.command {
         Command::Init => {
             let hello = backend
@@ -1306,7 +1348,9 @@ fn run_via_daemon(
         | Command::Backup(_) => Err(anyhow!(
             "this command needs direct store access; stop hivemindd or use a different --dir"
         )),
-        Command::Mcp { .. } | Command::Daemon(_) => unreachable!("handled earlier"),
+        Command::Mcp { .. } | Command::Daemon(_) | Command::Watch(_) => {
+            unreachable!("handled earlier")
+        }
     }
 }
 
@@ -1523,6 +1567,15 @@ fn actor(cli: &Cli) -> Actor {
         agent: cli.agent.clone(),
         session: cli.session.clone(),
     }
+}
+
+fn actor_params(actor: &Actor) -> serde_json::Value {
+    serde_json::json!({
+        "principal": actor.principal,
+        "agent": actor.agent,
+        "session": actor.session,
+        "human": matches!(actor.kind, ActorKind::Human),
+    })
 }
 
 fn workspace_root(args: &ContextArgs) -> Option<PathBuf> {

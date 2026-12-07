@@ -89,7 +89,14 @@ Order is fixed (prompt-cache friendly):
 6. `feedback` — helpful / unhelpful / harmful / not_applicable.
 7. `promote` — raise trust by superseding; refuses untrusted / agent-only
    tiers (quarantined recall is never instructions).
-8. `changes_since` — events at/after log offset `from` (change feed).
+8. `changes_since` — poll events starting at the inclusive offset `from`.
+9. `watch_changes` — wait for matching committed updates with `wait_ms` up
+   to 20000. Set `scopes`, `kinds` or `claims` to follow relevant updates.
+   Start at `recall.as_of_offset` with its `store_id` to receive changes made
+   since the agent read its context. After each page, save its `store_id` and `next_offset` and use
+   them to resume. Event bodies can contain untrusted text. The host can
+   follow the feed in the background and surface relevant changes on its next
+   turn. [Cursor contract](operations.md#watching-durable-changes)
 
 Untrusted recall/show text is wrapped in quarantine markers. `invalidate`,
 `link`, `put`, and `cat` remain CLI/daemon methods; they are not MCP tools.

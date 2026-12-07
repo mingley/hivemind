@@ -38,6 +38,7 @@ fn mcp_tools_list_names_in_deterministic_order() {
             "remember",
             "retract",
             "show",
+            "watch_changes",
         ]
     );
     // Second call must match (deterministic).
@@ -47,6 +48,21 @@ fn mcp_tools_list_names_in_deterministic_order() {
         .map(|t| t.name.to_string())
         .collect();
     assert_eq!(names, again);
+    let watch = HiveMcp::tool_router()
+        .list_all()
+        .into_iter()
+        .find(|tool| tool.name == "watch_changes")
+        .unwrap();
+    assert_eq!(watch.input_schema["required"], json!(["from"]));
+    let properties = watch.input_schema["properties"].as_object().unwrap();
+    for key in [
+        "from", "limit", "wait_ms", "store_id", "scopes", "claims", "kinds",
+    ] {
+        assert!(
+            properties.contains_key(key),
+            "missing watch parameter {key}"
+        );
+    }
 }
 
 #[test]

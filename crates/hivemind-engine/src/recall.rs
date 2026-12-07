@@ -218,6 +218,8 @@ pub struct Brief {
     pub matched: usize,
     pub omitted: usize,
     pub estimated_tokens: usize,
+    pub store_id: String,
+    /// First log offset after this briefing's view.
     pub as_of_offset: u64,
     pub rendered: String,
 }
@@ -230,7 +232,8 @@ pub struct Recall {
     /// Matches left out by the limit or the token budget.
     pub omitted: usize,
     pub estimated_tokens: usize,
-    /// The log offset these results reflect.
+    pub store_id: String,
+    /// First log offset after this result's view. Resume a watch here.
     pub as_of_offset: u64,
     pub ranking: &'static str,
 }
@@ -342,17 +345,11 @@ pub(crate) enum RecallMode {
     SmallProjectBrief,
 }
 
-pub(crate) fn eligible_for_brief(state: &State, row: &ClaimRow) -> bool {
-    // A clean, underived claim always has at least Agent trust. A derived
-    // claim can inherit Untrusted even when its own taint bit is clear.
-    !row.tainted && (row.derived_from.is_empty() || state.belief(row).trust != TrustTier::Untrusted)
-}
-
-pub(crate) fn recall(state: &State, query: &Query, mode: RecallMode) -> Recall {
+pub(crate) fn recall(state: &State, query: &Query, mode: RecallMode, store_id: &str) -> Recall {
     if mode == RecallMode::SmallProjectBrief {
         let postings = state.scope_postings(&query.scopes);
         let candidates = postings.into_iter().flatten().map(|&doc| (doc, 1.0));
-        return rank_candidates(state, query, mode, candidates);
+        return rank_candidates(state, query, mode, candidates, store_id);
     }
     let vector_hits: Vec<(u32, f32)> = query
         .query_vector
@@ -383,7 +380,7 @@ pub(crate) fn recall(state: &State, query: &Query, mode: RecallMode) -> Recall {
         vector::rrf_fuse(&lexical, &vector_hits, RRF_K)
     };
 
-    rank_candidates(state, query, mode, candidates.into_iter())
+    rank_candidates(state, query, mode, candidates.into_iter(), store_id)
 }
 
 fn rank_candidates(
@@ -391,6 +388,7 @@ fn rank_candidates(
     query: &Query,
     mode: RecallMode,
     candidates: impl Iterator<Item = (u32, f32)>,
+    store_id: &str,
 ) -> Recall {
     let now = query.now.unwrap_or_else(Timestamp::now);
     // Pass 1: filters and cheap per-row multipliers.
@@ -407,7 +405,7 @@ fn rank_candidates(
         if applicability.is_mismatch() && !query.include_inapplicable {
             continue;
         }
-        if mode != RecallMode::Search && !eligible_for_brief(state, row) {
+        if mode != RecallMode::Search && state.read_taints_session(row) {
             continue;
         }
         let mut score = base * row_multiplier(row, &applicability, now);
@@ -483,6 +481,7 @@ fn rank_candidates(
         matched,
         cards: kept,
         estimated_tokens: tokens,
+        store_id: store_id.to_owned(),
         as_of_offset: state.next_offset,
         ranking: if query.timeline {
             "recorded-at-asc"

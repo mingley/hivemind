@@ -32,3 +32,8 @@ Treat numbers as the sources' numbers: vendor benchmarks are leads, not proof.
 
 - **[V]** LangGraph lets an agent retrieve a cross-session memory using a namespace and key. **[Inf]** In Hivemind, a team can use a scope and an exact `about` entity for this workflow. An atomic conditional create lets whichever agent arrives first establish the initial claim. [LangGraph memory storage](https://docs.langchain.com/oss/python/concepts/memory#memory-storage)
 - **[V]** LongMemEval tests knowledge updates, temporal reasoning, and abstention, and reports retrieval gains from narrowing the time searched. **[Inf]** Hivemind can expose the assertion date and replacement history directly, giving the caller evidence for when a decision was recorded and which revision is current. [LongMemEval, ICLR 2025](https://proceedings.iclr.cc/paper_files/paper/2025/hash/d813d324dbf0598bbdc9c8e79740ed01-Abstract-Conference.html)
+
+## Live coordination, December 7, 2026
+
+- **[V]** Kubernetes lets a client read a collection and then watch changes starting from its resource version. **[Inf]** Hivemind can use a store ID and the exclusive log offset returned by recall to cover writes that happen between reading an agent's context and opening its watch. [Kubernetes API concepts](https://kubernetes.io/docs/reference/using-api/api-concepts/#efficient-detection-of-changes)
+- **[V]** JetStream pull consumers track delivery and acknowledgement and can redeliver work. **[Inf]** Delivering a Hivemind update and completing a handoff are distinct events. Named checkpoints and explicit completion guarded by a work lease are a next step for restartable workers. [JetStream pull consumers](https://docs.nats.io/learn/jetstream/pull-consumers)

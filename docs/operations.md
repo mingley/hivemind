@@ -72,12 +72,14 @@ tags in one store. Golden fixtures:
 
 ### Shared service (`hivemind serve`)
 
+Choose `--managed-credentials` or supply all three secrets below.
+
 | Variable | Purpose | Default |
 |---|---|---|
 | `HIVEMIND_ROOT` | Multi-tenant root (`tenants/<id>/`) | `~/.hivemind` |
-| `HIVEMIND_TOKEN` | Bootstrap / admin bearer (**required**; must differ from the other two secrets) | — |
-| `HIVEMIND_OAUTH_CLIENT_SECRET` | OAuth confidential client secret (**required**; distinct) | — |
-| `HIVEMIND_SIGNING_KEY` | Access-token HMAC signing key (**required**; distinct) | — |
+| `HIVEMIND_TOKEN` | Bootstrap / admin bearer | — |
+| `HIVEMIND_OAUTH_CLIENT_SECRET` | OAuth confidential client secret | — |
+| `HIVEMIND_SIGNING_KEY` | Access-token HMAC signing key | — |
 | `HIVEMIND_DEFAULT_TENANT` | Tenant behind `/mcp` | `default` |
 | `HIVEMIND_PUBLIC_BASE` | Public base URL in OAuth metadata | `http://{listen}` |
 | `HIVEMIND_OAUTH_CLIENT_ID` | Pre-registered confidential client id | `hivemind-cli` |
@@ -168,7 +170,39 @@ curl -sS "http://127.0.0.1:8787/readyz"
 curl -sS "http://127.0.0.1:8787/metrics"
 ```
 
-## Run: shared service
+## Starting with managed credentials
+
+On `main`, start an authenticated server in the foreground with one command.
+The HTTP endpoint binds to `127.0.0.1:8787` and gRPC to `127.0.0.1:8788`.
+
+```sh
+hivemind serve --managed-credentials --root ./hive-server
+```
+
+First startup creates `./hive-server/server-credentials.json` with mode
+`0600`. Reusing the root preserves the credentials and tenant memories.
+The file contains the bootstrap admin bearer, the OAuth client secret, and
+the access-token signing key. Keep this operator file private and back it up
+separately from tenant backups. The default machine client, `hivemind-cli`,
+can access the `default` tenant.
+
+To try a worker from a second shell on the server, read its OAuth client
+secret. The worker obtains a short-lived access token and renews it when it
+expires.
+
+```sh
+export HIVEMIND_OAUTH_CLIENT_SECRET="$(jq -er .oauth_client_secret ./hive-server/server-credentials.json)"
+hivemind watch --remote http://127.0.0.1:8787 --tenant default
+```
+
+For workers on another machine, put the server behind a TLS reverse proxy,
+set `HIVEMIND_PUBLIC_BASE` to its HTTPS URL and `HIVEMIND_REQUIRE_TLS=1`,
+and provision each worker with a client ID and secret for its tenant.
+`HIVEMIND_OAUTH_CLIENT_ID` defaults to `hivemind-cli`. A worker can also
+supply an access token in `HIVEMIND_TOKEN`, which takes precedence. The CLI
+supports SSH-tunneled loopback HTTP. [Access policy and TLS](../SECURITY.md)
+
+## Running with operator-supplied secrets
 
 ```bash
 export HIVEMIND_TOKEN="$(openssl rand -hex 32)"
@@ -216,10 +250,53 @@ curl -X POST -H "Authorization: Bearer $HIVEMIND_TOKEN" \
   "http://127.0.0.1:8787/v1/tenants/acme/backup"
 ```
 
-**Change feed / sync cursor:** `GET /v1/tenants/{tenant}/changes?from=<offset>`
-(or daemon/MCP `changes_since`). Clients advance `from` using the highest
-offset received. `readyz` / `hivemind_log_offset` expose the server's next
-append offset for lag checks.
+### Watching durable changes
+
+Use `hivemind watch` locally or pass `--remote URL --tenant NAME` to watch a
+shared server. `--scope project:demo --kind preference` selects matching
+claim changes. Omit the filters to receive all tenant events, including leases
+and handoffs. A claim filter matches the event's primary claim. A promotion
+is an assertion in the destination scope. Use an unfiltered tenant watch when
+tracking moves between scopes. The tenant grant controls access. Scope and
+kind select which authorized events the caller wants.
+
+For a program, use MCP or JSON RPC `watch_changes`, gRPC `WatchChanges`, or
+`GET /v1/tenants/{tenant}/watch?from=0&wait_ms=20000&scope=project:demo`.
+The HTTP GET accepts one scope and kind. The RPCs can select multiple scopes,
+kinds and claims. `from` is inclusive. A zero wait polls immediately and the
+maximum wait is 20 seconds. The page size defaults to 100 and goes up to 256.
+The typed gRPC request starts at offset zero when its scalar `from` is omitted.
+
+- Start at `from=0` for history. To follow new work, get the tenant's `hello`
+  and start at its `next_offset`. The CLI does this automatically.
+- To keep a worker's context current, start with a scoped `recall` or `brief`.
+  Each returns `store_id` and `as_of_offset` together. Start the first watch
+  at that `as_of_offset` in that store. This covers updates committed while the
+  worker was processing its initial context. Re-run recall when a matching
+  change arrives to refresh the current, ranked preferences or learnings.
+- Process the page's `events` in order. Persist its `store_id`, `next_offset`
+  and your filter together after processing. Send the same `store_id` and
+  filters and use `next_offset` as `from` on the next call or after reconnect.
+  A replay can re-deliver an event if the worker stops before saving the cursor.
+  Use `(store_id, offset)` to deduplicate effects.
+- An empty page can advance the cursor past unrelated records. `head_offset`
+  is the exclusive durable head observed by that read. If `next_offset` is
+  smaller, request the next page immediately. Once caught up, workers can
+  wait inside a request until a commit or the deadline. The server coalesces
+  notifications and reads events back from the store's log.
+- For CLI consumers, `--json` emits one complete page per line and `--once`
+  exits after one page. Resume with `--from OFFSET --store-id ID`.
+  A mismatched store ID or a future offset returns an error.
+
+A complete backup preserves the store ID. Keep one writable copy of a given
+tenant log and reconcile worker checkpoints when restoring to an earlier backup.
+
+The polling API `changes_since` (HTTP `/changes`) also returns a safe
+`next_offset` for positive page sizes. Use the returned cursor after filtered
+or partial pages. The `hivemind_log_offset` metric exposes the server's next
+append offset for lag monitoring.
+
+### Restoring a backup
 
 Restore: stop writers, copy the **entire backup directory**, including `blobs/`
 and `MANIFEST`, into an empty tenant store directory, then open with

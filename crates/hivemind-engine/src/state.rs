@@ -904,6 +904,13 @@ impl State {
         self.belief_at(row, 0)
     }
 
+    pub(crate) fn read_taints_session(&self, row: &ClaimRow) -> bool {
+        // Underived clean claims always have at least Agent trust. A derived
+        // claim can inherit Untrusted even when its own taint bit is clear.
+        row.tainted
+            || (!row.derived_from.is_empty() && self.belief(row).trust == TrustTier::Untrusted)
+    }
+
     fn belief_at(&self, row: &ClaimRow, depth: usize) -> Belief {
         let conflicts: BTreeSet<ClaimId> = self
             .edges_of(&row.id)

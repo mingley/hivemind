@@ -25,7 +25,8 @@ pub mod pb {
 
 use pb::hivemind_server::{Hivemind, HivemindServer};
 use pb::{
-    ChangesSinceRequest, ChangesSinceResponse, HelloRequest, HelloResponse, RpcRequest, RpcResponse,
+    ChangesSinceRequest, ChangesSinceResponse, HelloRequest, HelloResponse, RpcRequest,
+    RpcResponse, WatchChangesRequest, WatchChangesResponse,
 };
 
 pub type SharedStores = Arc<Mutex<HashMap<String, Arc<Service>>>>;
@@ -116,7 +117,8 @@ impl Hivemind for GrpcState {
                 .map_err(|e| Status::invalid_argument(format!("params_json: {e}")))?
         };
         let value = service
-            .dispatch_with_principal(&inner.method, params, Some(&identity.principal))
+            .dispatch_async_with_principal(&inner.method, params, Some(&identity.principal))
+            .await
             .map_err(|e| match e.downcast_ref::<hivemind_engine::Error>() {
                 Some(hivemind_engine::Error::EntityExists { .. }) => {
                     Status::already_exists(e.to_string())
@@ -141,13 +143,41 @@ impl Hivemind for GrpcState {
             inner.limit as usize
         };
         let value = service
-            .dispatch(
+            .dispatch_async_with_principal(
                 "changes_since",
                 json!({ "from": inner.from, "limit": limit }),
+                Some(&identity.principal),
             )
+            .await
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
         let json = serde_json::to_string(&value).map_err(|e| Status::internal(e.to_string()))?;
         Ok(Response::new(ChangesSinceResponse { json }))
+    }
+
+    async fn watch_changes(
+        &self,
+        request: Request<WatchChangesRequest>,
+    ) -> Result<Response<WatchChangesResponse>, Status> {
+        let identity = self.authorize(&request)?;
+        let q = request.into_inner();
+        self.check_access(&identity, &q.tenant)?;
+        let service = self.service_for(&q.tenant)?;
+        let params = json!({
+            "from": q.from, "limit": (q.limit != 0).then_some(q.limit),
+            "wait_ms": q.wait_ms, "store_id": (!q.store_id.is_empty()).then_some(q.store_id),
+            "actor": {"session": (!q.session.is_empty()).then_some(q.session)},
+            "filter": {
+                "scopes": (!q.scopes.is_empty()).then_some(q.scopes),
+                "kinds": (!q.kinds.is_empty()).then_some(q.kinds),
+                "claims": (!q.claims.is_empty()).then_some(q.claims),
+            },
+        });
+        let page = service
+            .dispatch_async_with_principal("watch_changes", params, Some(&identity.principal))
+            .await
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let json = serde_json::to_string(&page).map_err(|e| Status::internal(e.to_string()))?;
+        Ok(Response::new(WatchChangesResponse { json }))
     }
 }
 

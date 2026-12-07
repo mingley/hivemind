@@ -55,6 +55,11 @@ jobs:
       - name: Capacity and latency budgets (Linux)
         if: runner.os == 'Linux'
         run: cargo run --release --locked -p hivemind-engine --example bench -- 100000 --check
+      - name: Verify delivery and resumption with 64 local and remote workers
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --release --locked -p hivemind
+          python3 scripts/bench-watch.py --subscribers 64 --rounds 5 --idle-seconds 1
       - name: 1,000-cycle crash soak (Linux)
         if: runner.os == 'Linux'
         env:

@@ -25,6 +25,14 @@ reject requests to open workspace files on the server.
 | OAuth client secret | `HIVEMIND_OAUTH_CLIENT_SECRET` / `--oauth-client-secret` | Pre-configured confidential client at `/oauth/token`. DCR may issue additional per-client secrets. |
 | Signing key | `HIVEMIND_SIGNING_KEY` / `--signing-key` | HMAC-BLAKE3 key for sealing access tokens. |
 
+With `serve --managed-credentials`, the server generates independent
+256-bit secrets and atomically installs them in `<root>/server-credentials.json`
+with owner-only permissions. It reuses the file on restart. Keep this file in
+the operator's custody. Workers can use tenant-scoped OAuth access tokens.
+The same tenant grants and authentication apply to the live change feed.
+An authorized tenant member can request its whole log. Scope and kind filters
+are delivery preferences. [Managed server setup](docs/operations.md#starting-with-managed-credentials)
+
 `serve` refuses to start if any are empty or if any two are equal. Do **not**
 reuse the bootstrap token as the client secret or signing key.
 

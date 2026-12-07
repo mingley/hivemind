@@ -41,8 +41,8 @@ pub use recall::{
 pub use snapshot::SnapshotInfo;
 pub use state::{ArtifactRow, Belief, LeaseRow, STATEMENT_CACHE_CHARS};
 pub use store::{
-    BackupReport, ChangesFilter, LeaseReceipt, LeaseView, Manifest, Options, Receipt, Remember,
-    Stats, Store, VerifyReport,
+    BackupReport, CHANGE_PAGE_MAX_EVENTS, ChangePage, ChangesFilter, LeaseReceipt, LeaseView,
+    Manifest, Options, Receipt, Remember, Stats, Store, VerifyReport,
 };
 #[cfg(feature = "embeddings")]
 pub use vector::Model2VecEmbedder;

@@ -286,3 +286,136 @@ fn hook_infers_scope_without_payload_cwd_and_budgets_the_injected_text() {
         .is_empty()
     );
 }
+
+#[test]
+fn watch_starts_a_shared_daemon_and_resumes_from_the_scanned_cursor() {
+    use std::io::BufRead;
+    use std::process::Stdio;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    run(hivemind(dir).args([
+        "remember",
+        "prior decision",
+        "--kind",
+        "decision",
+        "--scope",
+        "project:api",
+    ]));
+    let mut watcher = hivemind(dir)
+        .env("HIVEMIND_IDLE_TIMEOUT", "2")
+        .args([
+            "watch",
+            "--session",
+            "watch-reader",
+            "--scope",
+            "project:api",
+            "--kind",
+            "decision",
+            "--once",
+            "--wait-ms",
+            "5000",
+            "--json",
+        ])
+        .stderr(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut ready = String::new();
+    std::io::BufReader::new(watcher.stderr.as_mut().unwrap())
+        .read_line(&mut ready)
+        .unwrap();
+    assert!(
+        ready.starts_with("watching store ") && ready.ends_with(" from offset 1\n"),
+        "{ready}"
+    );
+
+    run(hivemind(dir).args(["remember", "unrelated event", "--scope", "project:api"]));
+    run(hivemind(dir).args([
+        "remember",
+        "follow-up decision",
+        "--origin",
+        "external",
+        "--kind",
+        "decision",
+        "--scope",
+        "project:api",
+    ]));
+    let result = watcher.wait_with_output().unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let page: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(page["events"].as_array().unwrap().len(), 1);
+    assert_eq!(page["events"][0]["offset"], 2);
+    assert_eq!(page["next_offset"], 3);
+    let id = page["store_id"].as_str().unwrap();
+
+    let resume = |from: &str, store: &str| {
+        let mut cmd = hivemind(dir);
+        cmd.args([
+            "watch",
+            "--from",
+            from,
+            "--store-id",
+            store,
+            "--once",
+            "--wait-ms",
+            "0",
+            "--limit",
+            "1",
+        ]);
+        cmd
+    };
+    let first = json(&mut resume("0", id));
+    assert_eq!(first["next_offset"], 1);
+    assert_eq!(first["head_offset"], 3);
+    let row: serde_json::Value = serde_json::from_str(&run(&mut resume("1", id))).unwrap();
+    assert_eq!(row["event"]["body"]["data"]["statement"], "unrelated event");
+    let end = json(&mut resume("3", id));
+    assert_eq!(end["events"], serde_json::json!([]));
+    assert_eq!(end["next_offset"], 3);
+    assert!(
+        !resume("1", "other-store")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let receipt = json(hivemind(dir).args([
+        "--session",
+        "watch-reader",
+        "remember",
+        "recorded after observing",
+        "--scope",
+        "project:api",
+    ]));
+    let detail = json(hivemind(dir).args(["show", receipt["claim"].as_str().unwrap()]));
+    assert_eq!(detail["tainted"], true);
+    hivemind::client::Client::connect(dir)
+        .unwrap()
+        .call("shutdown", serde_json::json!({}))
+        .unwrap();
+}
+
+#[test]
+fn remote_watch_rejects_insecure_bearer_destinations_before_connecting() {
+    let tmp = tempfile::tempdir().unwrap();
+    for url in [
+        "http://memory.example",
+        "https://test-bearer@memory.example",
+        "https://memory.example/?access_token=test-bearer",
+    ] {
+        let output = hivemind(tmp.path())
+            .env("HIVEMIND_TOKEN", "test-bearer")
+            .args(["watch", "--remote", url, "--once"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(error.contains("--remote"), "{error}");
+        assert!(!error.contains("test-bearer"));
+    }
+}

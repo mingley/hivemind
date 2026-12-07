@@ -626,7 +626,7 @@ async fn rate_limit_token_and_rpc_return_429_ops_exempt() {
         "expected RPC 429 after bursting: {rpc_statuses:?}"
     );
     let limited = client
-        .get(format!("http://{addr}/v1/tenants"))
+        .get(format!("http://{addr}/v1/tenants/default/watch?from=0"))
         .header("Authorization", format!("Bearer {token}"))
         .send()
         .await
@@ -1210,7 +1210,7 @@ async fn defaults_deny_cross_tenant_and_admin_actions() {
             .status(),
         200
     );
-    for suffix in ["hello", "changes"] {
+    for suffix in ["hello", "changes", "watch?from=0"] {
         assert_eq!(
             client
                 .get(format!("{base}/v1/tenants/other/{suffix}"))
@@ -1379,6 +1379,47 @@ async fn mcp_uses_request_identity_and_binds_sessions() {
     assert!(provenance["citations"][0]["content_hash"].is_null());
     assert!(provenance["evidence"].as_array().is_none_or(Vec::is_empty));
 
+    let call = |bearer: &str, message: &serde_json::Value| {
+        client
+            .post(&url)
+            .bearer_auth(bearer)
+            .header("accept", "application/json, text/event-stream")
+            .header("mcp-session-id", &session)
+            .json(message)
+    };
+    let watch = json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{
+        "name":"watch_changes","arguments":{
+            "from":receipt["offset"].as_u64().unwrap() + 1,"wait_ms":5000,"scopes":["project:security"]
+        }
+    }});
+    assert_eq!(call(&access, &watch).send().await.unwrap().status(), 403);
+    let read = async {
+        let response = call("bootstrap-token", &watch).send().await.unwrap();
+        let reply = mcp_result(&response.text().await.unwrap());
+        serde_json::from_str::<serde_json::Value>(
+            reply["result"]["content"][0]["text"].as_str().unwrap(),
+        )
+        .unwrap()
+    };
+    let write = async {
+        tokio::time::sleep(Duration::from_millis(75)).await;
+        let update = json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{
+            "name":"remember","arguments":{"statement":"Change during the watch","scope":"project:security"}
+        }});
+        let response = call("bootstrap-token", &update).send().await.unwrap();
+        let reply = mcp_result(&response.text().await.unwrap());
+        serde_json::from_str::<serde_json::Value>(
+            reply["result"]["content"][0]["text"].as_str().unwrap(),
+        )
+        .unwrap()
+    };
+    let (page, written) = tokio::join!(read, write);
+    assert_eq!(
+        page["events"][0]["event"]["body"]["claim"], written["claim"],
+        "{page}"
+    );
+    assert!(page["store_id"].is_string());
+
     req["id"] = 3.into();
     req["params"]["arguments"]["evidence_files"] = json!(["build-notes.md"]);
     let rejected = client
@@ -1487,6 +1528,402 @@ async fn http_and_grpc_share_store_and_enforce_same_grants() {
         .await
         .unwrap_err();
     assert_eq!(denied.code(), tonic::Code::PermissionDenied);
+    let denied = grpc
+        .watch_changes(authenticated(
+            hivemind::grpc::pb::WatchChangesRequest {
+                tenant: "other".into(),
+                ..Default::default()
+            },
+            &access,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(denied.code(), tonic::Code::PermissionDenied);
     assert!(!root.path().join("tenants/other").exists());
     serve.abort();
+}
+
+#[tokio::test]
+async fn http_watch_resumes_filtered_pages_and_wakes_during_another_request() {
+    let root = tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    let serve = tokio::spawn(http::serve(test_args(root.path().to_owned(), addr)));
+    wait_for(addr).await;
+    let client = reqwest::Client::new();
+    let access = oauth_access(&client, addr, "client-secret").await;
+    let tenants = format!("http://{addr}/v1/tenants");
+    let url = format!("{tenants}/alpha/watch");
+    assert_eq!(
+        client
+            .get(&url)
+            .query(&[("from", 0)])
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+
+    let remember = |tenant: &str, scope: &str, kind: &str, statement: &str| {
+        client.post(format!("{tenants}/{tenant}/rpc")).bearer_auth(&access)
+            .json(&json!({"method":"remember","params":{"scope":scope,"kind":kind,"statement":statement}}))
+            .send()
+    };
+    for (tenant, scope, kind, statement) in [
+        ("beta", "project:x", "decision", "other tenant"),
+        ("alpha", "project:x", "fact", "other kind"),
+        ("alpha", "project:y", "decision", "other project"),
+        ("alpha", "project:x", "decision", "first matching decision"),
+        ("alpha", "project:x", "decision", "second matching decision"),
+    ] {
+        remember(tenant, scope, kind, statement)
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+    }
+    let response = client
+        .get(&url)
+        .bearer_auth(&access)
+        .query(&[
+            ("from", "0"),
+            ("limit", "1"),
+            ("kind", "decision"),
+            ("scope", "project:x"),
+        ])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    let first: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(first["events"].as_array().unwrap().len(), 1);
+    assert_eq!(first["events"][0]["offset"], 2);
+    assert_eq!(first["next_offset"], 3);
+    assert_eq!(first["head_offset"], 4);
+    let id = first["store_id"].as_str().unwrap();
+
+    let second: serde_json::Value = client.post(format!("{tenants}/alpha/rpc")).bearer_auth(&access)
+        .json(&json!({"method":"watch_changes","params":{
+            "from":first["next_offset"],"store_id":id,"filter":{"scopes":["project:x"],"kinds":["decision"]}
+        }})).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(second["events"].as_array().unwrap().len(), 1);
+    assert_eq!(second["events"][0]["offset"], 3);
+    assert_eq!(second["next_offset"], 4);
+    let mismatch = client
+        .get(format!("{tenants}/beta/watch"))
+        .bearer_auth(&access)
+        .query(&[("from", "0"), ("store_id", id)])
+        .send()
+        .await
+        .unwrap();
+    assert!(mismatch.status().is_client_error());
+
+    let watch = client
+        .get(url)
+        .bearer_auth(&access)
+        .query(&[("from", "4"), ("store_id", id), ("wait_ms", "2000")])
+        .send();
+    let (page, writer) = tokio::join!(watch, async {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        remember("alpha", "project:x", "decision", "wake the waiting agent").await
+    });
+    let receipt: serde_json::Value = writer
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let page: serde_json::Value = page
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(page["store_id"], id);
+    assert_eq!(
+        page["events"][0]["event"]["body"]["claim"],
+        receipt["claim"]
+    );
+    assert_eq!(page["next_offset"], 5);
+
+    // The single-threaded server must also admit the write that satisfies
+    // a read-your-writes request waiting for an unpublished offset.
+    let read = client
+        .post(format!("{tenants}/alpha/rpc"))
+        .bearer_auth(&access)
+        .json(&json!({"method":"recall_by_time","params":{"query":"barrier","min_offset":5}}))
+        .send();
+    let (response, write) = tokio::join!(read, async {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        remember("alpha", "project:x", "fact", "barrier satisfied").await
+    });
+    let recall: serde_json::Value = response
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let write: serde_json::Value = write
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(recall["cards"][0]["id"], write["claim"]);
+    serve.abort();
+}
+
+#[tokio::test]
+async fn watch_cli_reads_an_authenticated_remote_tenant() {
+    let root = tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    let server = tokio::spawn(http::serve(test_args(root.path().to_owned(), addr)));
+    wait_for(addr).await;
+    let client = reqwest::Client::new();
+    let access = oauth_access(&client, addr, "client-secret").await;
+    let base = format!("http://{addr}");
+    let rpc = |method: &str, params: serde_json::Value| {
+        client
+            .post(format!("{base}/v1/tenants/acme/rpc"))
+            .bearer_auth(&access)
+            .json(&json!({"method":method, "params":params}))
+            .send()
+    };
+    let response = rpc("remember", json!({"statement":"Use shared decisions", "scope":"project:org/api&db", "kind":"decision", "origin":"external"})).await.unwrap();
+    assert!(
+        response.status().is_success(),
+        "{}",
+        response.text().await.unwrap()
+    );
+    let watch = |token: &str| {
+        let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_hivemind"));
+        cmd.env("HIVEMIND_TOKEN", token).args([
+            "watch",
+            "--session",
+            "remote observer",
+            "--remote",
+            &base,
+            "--tenant",
+            "acme",
+            "--scope",
+            "project:org/api&db",
+            "--kind",
+            "decision",
+            "--from",
+            "0",
+            "--once",
+            "--wait-ms",
+            "0",
+            "--json",
+        ]);
+        cmd
+    };
+    let output = watch(&access).output().await.unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let page: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(page["events"].as_array().unwrap().len(), 1);
+    assert_eq!(page["events"][0]["offset"], 0);
+    assert_eq!(page["next_offset"], 1);
+    assert!(page["store_id"].is_string());
+    let receipt: serde_json::Value = rpc(
+        "remember",
+        json!({"statement":"A follow-up observation", "scope":"project:org/api&db", "kind":"fact", "actor":{"session":"remote observer"}}),
+    )
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let detail: serde_json::Value = rpc("show", json!({"id":receipt["claim"]}))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(detail["tainted"], true);
+    let machine = watch("")
+        .env_remove("HIVEMIND_TOKEN")
+        .env_remove("HIVEMIND_OAUTH_CLIENT_ID")
+        .env("HIVEMIND_OAUTH_CLIENT_SECRET", "client-secret")
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        machine.status.success(),
+        "{}",
+        String::from_utf8_lossy(&machine.stderr)
+    );
+    let machine_page: serde_json::Value = serde_json::from_slice(&machine.stdout).unwrap();
+    assert_eq!(machine_page["events"], page["events"]);
+    let denied = watch("wrong-bearer")
+        .env("HIVEMIND_OAUTH_CLIENT_SECRET", "client-secret")
+        .output()
+        .await
+        .unwrap();
+    let error = String::from_utf8(denied.stderr).unwrap();
+    assert!(!denied.status.success());
+    assert!(error.contains("401"), "{error}");
+    assert!(!error.contains("wrong-bearer"));
+    server.abort();
+}
+
+#[tokio::test]
+async fn watch_cli_refuses_to_forward_credentials_through_redirects() {
+    use axum::{
+        Router,
+        http::StatusCode,
+        response::Redirect,
+        routing::{any, get, post},
+    };
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new()
+        .route(
+            "/oauth/token",
+            post(|| async { Redirect::temporary("/other") }),
+        )
+        .route(
+            "/v1/tenants/default/hello",
+            get(|| async { Redirect::temporary("/other") }),
+        )
+        .route("/other", any(|| async { StatusCode::IM_A_TEAPOT }));
+    let server = tokio::spawn(async { axum::serve(listener, app).await.unwrap() });
+    for name in ["HIVEMIND_TOKEN", "HIVEMIND_OAUTH_CLIENT_SECRET"] {
+        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_hivemind"))
+            .env_remove("HIVEMIND_TOKEN")
+            .env_remove("HIVEMIND_OAUTH_CLIENT_SECRET")
+            .env(name, "test-credential")
+            .args(["watch", "--remote", &base, "--once"])
+            .output()
+            .await
+            .unwrap();
+        assert!(!output.status.success());
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(error.contains("307"), "{error}");
+        assert!(!error.contains("test-credential"));
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn watch_cli_renews_a_machine_token_at_the_same_cursor_under_a_path_prefix() {
+    use axum::{
+        Form, Json, Router,
+        extract::Query,
+        http::{HeaderMap, StatusCode},
+        response::IntoResponse,
+        routing::{get, post},
+    };
+    use std::collections::HashMap;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let exchanges = Arc::new(AtomicUsize::new(0));
+    let endpoint = {
+        let exchanges = exchanges.clone();
+        move |Form(form): Form<HashMap<String, String>>| {
+            let exchanges = exchanges.clone();
+            async move {
+                if form["client_id"] != "build-worker"
+                    || form["client_secret"] != "worker-secret"
+                    || form["scope"] != "hivemind"
+                    || form["grant_type"] != "client_credentials"
+                {
+                    return StatusCode::BAD_REQUEST.into_response();
+                }
+                let n = exchanges.fetch_add(1, Ordering::SeqCst) + 1;
+                Json(json!({"access_token": format!("access-{n}"), "token_type": "Bearer"}))
+                    .into_response()
+            }
+        }
+    };
+    let watch = |headers: HeaderMap, Query(q): Query<HashMap<String, String>>| async move {
+        if q["store_id"] != "same-store" || q["scope"] != "project:team/api" {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        let auth = headers["authorization"].to_str().unwrap();
+        // The first page succeeds, its token expires, and permission is revoked
+        // after the second page. Any restart at the head would skip offset 8.
+        let offset = match (q["from"].as_str(), auth) {
+            ("7", "Bearer access-1") => 7,
+            ("8", "Bearer access-1") => return StatusCode::UNAUTHORIZED.into_response(),
+            ("8", "Bearer access-2") => 8,
+            ("9", "Bearer access-2" | "Bearer access-3") => {
+                return StatusCode::UNAUTHORIZED.into_response();
+            }
+            _ => return StatusCode::BAD_REQUEST.into_response(),
+        };
+        Json(json!({"store_id":"same-store", "events":[{"offset":offset,"event":{"body":{}}}],"next_offset":offset+1,"head_offset":offset+1})).into_response()
+    };
+    let routes = Router::new().route("/oauth/token", post(endpoint))
+        .route("/v1/tenants/team/hello", get(|| async { Json(json!({"protocol":"hivemind-socket-v1", "version":"test", "store_id":"same-store", "next_offset":7})) }))
+        .route("/v1/tenants/team/watch", get(watch));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/tools/hive", listener.local_addr().unwrap());
+    let server = tokio::spawn(async {
+        axum::serve(listener, Router::new().nest("/tools/hive", routes))
+            .await
+            .unwrap()
+    });
+    let output = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_hivemind"))
+            .kill_on_drop(true)
+            .env_remove("HIVEMIND_TOKEN")
+            .env("HIVEMIND_OAUTH_CLIENT_ID", "build-worker")
+            .env("HIVEMIND_OAUTH_CLIENT_SECRET", "worker-secret")
+            .args([
+                "watch",
+                "--remote",
+                &base,
+                "--tenant",
+                "team",
+                "--scope",
+                "project:team/api",
+                "--json",
+            ])
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(!output.status.success());
+    assert!(
+        stderr.contains("401") && stderr.contains("--from 9"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("worker-secret") && !stderr.contains("access-"));
+    assert_eq!(exchanges.load(Ordering::SeqCst), 3);
+    let offsets: Vec<_> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let page: serde_json::Value = serde_json::from_str(line).unwrap();
+            page["events"][0]["offset"].as_u64().unwrap()
+        })
+        .collect();
+    assert_eq!(offsets, [7, 8]);
+    server.abort();
 }

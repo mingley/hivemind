@@ -60,6 +60,26 @@ retrieve.
 | G8 | **Evolvable.** A path to replication and sharding stays open without committing to it now | Design review of IDs, log format, and idempotency ([04](04-architecture-and-decisions.md)) |
 | G9 | **Agent-agnostic.** Works with any MCP-capable agent, without lock-in to one vendor | Integration tests with at least two agent harnesses |
 
+### Coordination and agent outcome targets
+
+These engineering targets cover a single server with durable writes. Each
+worker can catch up independently using its own cursor. The tenant store
+is the unit of ownership and placement.
+
+| Priority | Capability | Acceptance test |
+|---|---|---|
+| 1 | Live delivery and offline catch-up | At 64 subscribed workers, the slowest worker receives the update within 25 ms at p95 over loopback. Every matching acknowledged event survives disconnect and restart. A denied tenant receives zero events. Measure sockets and authenticated HTTP separately. |
+| 2 | Lightweight first run | From extracted binaries, two local shells share a preference without configuration. A single server command creates private persistent credentials. A worker can authenticate and resume after restart. At 64 idle HTTP watchers, target less than one percent of a core and less than 16 MiB additional RSS over the warm server. |
+| 3 | Durable handoffs between workers | Add named consumer checkpoints and explicit acknowledgement for a unit of work, building on existing fenced leases. Kill a worker before and after acknowledgement across 1,000 handoffs. Recover every unacknowledged job and accept each completion once. |
+| 4 | A per-turn briefing of changed preferences, decisions and learned fixes | Fit relevant changes since the worker's last turn into its token budget. Compare with ordinary recall on at least 50 paired agent runs covering corrections, handoffs, unrelated tasks and conflicting preferences. Target 20% fewer repeated investigations with equal or higher task success, zero use of withdrawn preferences as current, and at most 5% additional tokens on unrelated tasks. |
+| 5 | Single-node capacity and scale-out | At 100k claims, test 256 watchers and 10 concurrent writers. Target p95 write-to-last-matching-worker below 50 ms, with zero missing events after a 30-second disconnect. Test placement of two tenants on separate servers and cursor recovery after moving a tenant backup. |
+
+The native release smoke test exercises onboarding and restoration. The
+fan-out harness measures **write start to decoded event**, including fsync and
+transport. The paired task runs measure agent behavior, which requires its own
+experiment. [Operations](operations.md#watching-durable-changes) ·
+[Measurements and reproduction](performance.md#live-update-delivery)
+
 ### Provisional targets (hypotheses to test, not commitments)
 
 These give the experiments something to fail against. Each will be revised

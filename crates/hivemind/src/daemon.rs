@@ -4,12 +4,9 @@ use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write as _};
 use std::net::SocketAddr;
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt};
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use axum::extract::State as AxumState;
@@ -23,6 +20,12 @@ use hivemind_engine::{Durability, Options, Store};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::{StreamableHttpServerConfig, StreamableHttpService};
 use sha2::{Digest, Sha256};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::watch;
+use tokio::task::JoinSet;
+use tokio::time::timeout;
 use tracing::{info, warn};
 
 use crate::embedder::EmbedderArgs;
@@ -32,7 +35,8 @@ use crate::protocol::{self, RUN_DIR, Request, Response};
 use crate::service::Service;
 use crate::sync;
 
-const CLIENT_POLL_READ_TIMEOUT: Duration = Duration::from_secs(1);
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const PARTIAL_FRAME_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_MCP_HTTP_TOKEN_FILE: &str = "mcp-http.token";
 
@@ -73,6 +77,27 @@ pub fn main_from_env() -> Result<()> {
 
 pub fn run(args: DaemonArgs) -> Result<()> {
     crate::obs::init_tracing();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(32)
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(serve(args));
+    // The accept loop has already drained in-flight responses for DRAIN_TIMEOUT.
+    runtime.shutdown_background();
+    result
+}
+
+async fn serve(args: DaemonArgs) -> Result<()> {
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    // Registering a receiver replaces SIGHUP's terminating default action.
+    // Detached daemons absorb terminal hangups for as long as they live.
+    let _hangup = args
+        .detached
+        .then(|| signal(SignalKind::hangup()))
+        .transpose()?;
+
     let dir = match args.dir {
         Some(d) => d,
         None => default_dir()?,
@@ -116,14 +141,10 @@ pub fn run(args: DaemonArgs) -> Result<()> {
     // Ensure the socket file is removed when we exit.
     let _guard = SocketGuard(sock_path.clone());
 
-    let shutdown = Arc::new(AtomicBool::new(false));
-    #[cfg(unix)]
-    spawn_signal_watcher(args.detached, Arc::clone(&shutdown))?;
-
-    let last_activity = Arc::new(AtomicU64::new(now_secs()));
-    let clients = Arc::new(AtomicU64::new(0));
-
-    let mcp_http_server = if let Some(addr) = args.mcp_http {
+    let (shutdown, mut stopping) = watch::channel(false);
+    let (clients, activity) = watch::channel(0usize);
+    let mut handlers = JoinSet::new();
+    if let Some(addr) = args.mcp_http {
         let token_path = args
             .mcp_http_token_file
             .clone()
@@ -135,24 +156,22 @@ pub fn run(args: DaemonArgs) -> Result<()> {
             .filter(|s| !s.trim().is_empty())
             .or_else(|| std::env::var("USER").ok().filter(|s| !s.trim().is_empty()))
             .unwrap_or_else(|| "local".into());
-        let (bound_addr, handle) = spawn_loopback_mcp_http(
-            addr,
-            token,
-            principal,
-            Arc::clone(&service),
-            Arc::clone(&last_activity),
-            Arc::clone(&clients),
-            Arc::clone(&shutdown),
-        )?;
-        info!(
-            mcp_http = %bound_addr,
-            token_file = %token_path.display(),
-            "hivemindd loopback MCP HTTP ready"
-        );
-        Some(handle)
-    } else {
-        None
-    };
+        let http = tokio::net::TcpListener::bind(addr)
+            .await
+            .with_context(|| format!("bind mcp-http {addr}"))?;
+        let bound = http.local_addr()?;
+        let app = loopback_router(bound, token, principal, service.clone(), clients.clone());
+        let mut stop = shutdown.subscribe();
+        handlers.spawn(async move {
+            let done = async move {
+                let _ = stop.wait_for(|&s| s).await;
+            };
+            if let Err(err) = axum::serve(http, app).with_graceful_shutdown(done).await {
+                warn!("mcp-http server error: {err:#}");
+            }
+        });
+        info!(mcp_http = %bound, token_file = %token_path.display(), "hivemindd loopback MCP HTTP ready");
+    }
 
     info!(
         store = %dir.display(),
@@ -162,239 +181,187 @@ pub fn run(args: DaemonArgs) -> Result<()> {
         "hivemindd ready"
     );
 
-    listener.set_nonblocking(true)?;
-
-    loop {
-        if shutdown.load(Ordering::Relaxed) {
-            info!("shutdown requested; stopping accept loop");
-            break;
-        }
-        match listener.accept() {
-            Ok((stream, _)) => {
-                last_activity.store(now_secs(), Ordering::Relaxed);
-                clients.fetch_add(1, Ordering::Relaxed);
-                let service = Arc::clone(&service);
-                let last_activity = Arc::clone(&last_activity);
-                let clients = Arc::clone(&clients);
-                let shutdown = Arc::clone(&shutdown);
-                thread::spawn(move || {
-                    let _client_guard = ClientGuard {
-                        clients: Arc::clone(&clients),
-                        last_activity: Arc::clone(&last_activity),
-                    };
-                    if let Err(err) = handle_client(stream, &service, &shutdown) {
+    let idle = idle_for(activity, Duration::from_secs(args.idle_timeout));
+    tokio::pin!(idle);
+    let result = loop {
+        tokio::select! {
+            _ = terminate.recv() => break Ok(()),
+            _ = interrupt.recv() => break Ok(()),
+            _ = stopping.changed() => break Ok(()),
+            _ = &mut idle, if args.idle_timeout > 0 => {
+                info!("idle timeout; exiting");
+                break Ok(());
+            }
+            Some(result) = handlers.join_next(), if !handlers.is_empty() => {
+                if let Err(err) = result {
+                    warn!("daemon handler exited: {err}");
+                }
+            }
+            accepted = listener.accept() => {
+                let (stream, _) = match accepted {
+                    Ok(connection) => connection,
+                    Err(err) => break Err(err).context("accept"),
+                };
+                let guard = ClientGuard::new(&clients);
+                let service = service.clone();
+                let shutdown = shutdown.clone();
+                handlers.spawn(async move {
+                    let _guard = guard;
+                    if let Err(err) = handle_client(stream, service, shutdown).await {
                         warn!("client error: {err:#}");
                     }
                 });
             }
-            Err(err) if err.kind() == ErrorKind::WouldBlock => {
-                if args.idle_timeout > 0
-                    && clients.load(Ordering::Relaxed) == 0
-                    && now_secs().saturating_sub(last_activity.load(Ordering::Relaxed))
-                        >= args.idle_timeout
-                {
-                    info!("idle timeout; exiting");
-                    break;
-                }
-                thread::sleep(Duration::from_millis(50));
-            }
-            Err(err) => return Err(err).context("accept"),
         }
-    }
-
-    // Signal auxiliary listeners (such as --mcp-http) to stop on exit.
-    shutdown.store(true, Ordering::Relaxed);
-
-    // Give active handlers a brief window to finish in-flight responses cleanly.
-    let drain_deadline = Instant::now() + Duration::from_secs(2);
-    while clients.load(Ordering::Relaxed) > 0 && Instant::now() < drain_deadline {
-        thread::sleep(Duration::from_millis(20));
-    }
-    if let Some(handle) = mcp_http_server {
-        let _ = handle.join();
-    }
-    Ok(())
+    };
+    drop(listener);
+    shutdown.send_replace(true);
+    let _ = timeout(DRAIN_TIMEOUT, async {
+        while handlers.join_next().await.is_some() {}
+    })
+    .await;
+    result
 }
 
-#[cfg(unix)]
-fn spawn_signal_watcher(detached: bool, shutdown: Arc<AtomicBool>) -> Result<()> {
-    use tokio::signal::unix::{SignalKind, signal};
+struct ClientGuard(watch::Sender<usize>);
 
-    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<()>>(1);
-    thread::Builder::new()
-        .name("hivemindd-signals".into())
-        .spawn(move || {
-            let rt = match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(rt) => rt,
-                Err(err) => {
-                    let _ = ready_tx.send(Err(err.into()));
-                    return;
-                }
-            };
-            rt.block_on(async move {
-                let mut sigterm = match signal(SignalKind::terminate()) {
-                    Ok(s) => s,
-                    Err(err) => {
-                        let _ = ready_tx.send(Err(err.into()));
-                        return;
-                    }
-                };
-                let mut sigint = match signal(SignalKind::interrupt()) {
-                    Ok(s) => s,
-                    Err(err) => {
-                        let _ = ready_tx.send(Err(err.into()));
-                        return;
-                    }
-                };
-                let mut sighup = if detached {
-                    match signal(SignalKind::hangup()) {
-                        Ok(s) => Some(s),
-                        Err(err) => {
-                            let _ = ready_tx.send(Err(err.into()));
-                            return;
-                        }
-                    }
-                } else {
-                    None
-                };
-                let _ = ready_tx.send(Ok(()));
-                loop {
-                    tokio::select! {
-                        _ = sigterm.recv() => {
-                            shutdown.store(true, Ordering::Relaxed);
-                            break;
-                        }
-                        _ = sigint.recv() => {
-                            shutdown.store(true, Ordering::Relaxed);
-                            break;
-                        }
-                        _ = async {
-                            if let Some(hup) = sighup.as_mut() {
-                                let _ = hup.recv().await;
-                            } else {
-                                std::future::pending::<()>().await;
-                            }
-                        } => {
-                            // Detached daemon ignores SIGHUP so terminal close
-                            // does not break active sessions.
-                        }
-                    }
-                }
-            });
-        })
-        .context("spawn signal watcher")?;
-    ready_rx
-        .recv()
-        .map_err(|_| anyhow!("signal watcher exited before registering handlers"))??;
-    Ok(())
-}
-
-struct ClientGuard {
-    clients: Arc<AtomicU64>,
-    last_activity: Arc<AtomicU64>,
+impl ClientGuard {
+    fn new(clients: &watch::Sender<usize>) -> Self {
+        clients.send_modify(|n| *n += 1);
+        Self(clients.clone())
+    }
 }
 
 impl Drop for ClientGuard {
     fn drop(&mut self) {
-        self.clients.fetch_sub(1, Ordering::Relaxed);
-        self.last_activity.store(now_secs(), Ordering::Relaxed);
+        self.0.send_modify(|n| *n -= 1);
     }
 }
 
-fn handle_client(stream: UnixStream, service: &Service, shutdown: &AtomicBool) -> Result<()> {
-    use std::io::{BufRead, BufReader};
-    // BSD/macOS may inherit O_NONBLOCK from the accepting listener. Each
-    // connection has its own blocking worker; WouldBlock must not close it.
-    stream.set_nonblocking(false)?;
-    // Use a short read timeout so idle sessions stay connected indefinitely
-    // while still noticing daemon shutdown within ~1s.
-    stream.set_read_timeout(Some(CLIENT_POLL_READ_TIMEOUT))?;
-    stream.set_write_timeout(Some(Duration::from_secs(30)))?;
-    let mut reader = BufReader::new(stream.try_clone()?);
-    let mut writer = stream;
+async fn idle_for(mut clients: watch::Receiver<usize>, duration: Duration) {
+    while clients.wait_for(|&n| n == 0).await.is_ok() {
+        // Any connect/disconnect starts a fresh idle interval, including a
+        // short-lived request that completes before this task sees the connect.
+        if !matches!(timeout(duration, clients.changed()).await, Ok(Ok(()))) {
+            return;
+        }
+    }
+}
+
+async fn handle_client(
+    stream: UnixStream,
+    service: Arc<Service>,
+    shutdown: watch::Sender<bool>,
+) -> Result<()> {
+    let mut stopping = shutdown.subscribe();
+    let mut io = BufReader::new(stream);
     let mut line = String::new();
-    let mut partial_started: Option<Instant> = None;
     loop {
         line.clear();
-        loop {
-            if shutdown.load(Ordering::Relaxed) && line.is_empty() {
+        let n = tokio::select! {
+            _ = stopping.wait_for(|&stop| stop) => return Ok(()),
+            n = read_frame(&mut io, &mut line, PARTIAL_FRAME_TIMEOUT) => n?,
+        };
+        if n == 0 {
+            return Ok(());
+        }
+        let response = match serde_json::from_str::<Request>(&line) {
+            Err(err) => Response::err(0, "invalid", format!("bad request: {err}")),
+            Ok(req) if req.method == "shutdown" => {
+                shutdown.send_replace(true);
+                write_response(
+                    io.get_mut(),
+                    &Response::ok(req.id, serde_json::json!({"stopping": true})),
+                )
+                .await?;
                 return Ok(());
             }
-            match reader.read_line(&mut line) {
-                Ok(0) => return Ok(()),
-                Ok(_) => {
-                    partial_started = None;
-                    break;
-                }
-                Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                    if line.is_empty() {
-                        continue;
-                    }
-                    let started = partial_started.get_or_insert_with(Instant::now);
-                    if started.elapsed() >= PARTIAL_FRAME_TIMEOUT {
-                        return Err(anyhow!("timed out reading partial request"));
-                    }
-                }
-                Err(err) => return Err(err.into()),
-            }
-        }
-        let req: Request = match serde_json::from_str(&line) {
-            Ok(r) => r,
-            Err(err) => {
-                let resp = Response::err(0, "invalid", format!("bad request: {err}"));
-                write_response(&mut writer, &resp)?;
-                continue;
-            }
+            Ok(req) if req.method == "watch_changes" => tokio::select! {
+                _ = stopping.wait_for(|&stop| stop) => return Ok(()),
+                response = dispatch_request(service.clone(), req, None) => response,
+            },
+            Ok(req) => dispatch_request(service.clone(), req, None).await,
         };
-        if req.method == "shutdown" {
-            shutdown.store(true, Ordering::Relaxed);
-            let resp = Response::ok(req.id, serde_json::json!({"stopping": true}));
-            write_response(&mut writer, &resp)?;
-            break;
+        write_response(io.get_mut(), &response).await?;
+    }
+}
+
+async fn read_frame(
+    reader: &mut (impl AsyncBufRead + Unpin),
+    line: &mut String,
+    partial_timeout: Duration,
+) -> Result<usize> {
+    // A connected agent can stay idle indefinitely. Once the first byte
+    // arrives, the entire frame shares one deadline, even for trickled input.
+    if reader.fill_buf().await?.is_empty() {
+        return Ok(0);
+    }
+    Ok(timeout(partial_timeout, reader.read_line(line))
+        .await
+        .context("timed out reading partial request")??)
+}
+
+async fn write_response(writer: &mut UnixStream, resp: &Response) -> Result<()> {
+    let mut bytes = serde_json::to_vec(resp)?;
+    bytes.push(b'\n');
+    timeout(WRITE_TIMEOUT, writer.write_all(&bytes))
+        .await
+        .context("timed out writing response")??;
+    Ok(())
+}
+
+async fn dispatch_request(
+    service: Arc<Service>,
+    req: Request,
+    principal: Option<String>,
+) -> Response {
+    let id = req.id;
+    let result = match req.method.as_str() {
+        // Every fresh socket sends a handshake. It only reads the published head.
+        "hello" | "ping" => return Response::ok(id, service.hello()),
+        "watch_changes" => {
+            service
+                .dispatch_async_with_principal(&req.method, req.params, principal.as_deref())
+                .await
         }
-        if req.method == "backup" {
-            let resp = match req
+        "backup" => {
+            let Some(dest) = req
                 .params
                 .get("dest")
                 .and_then(|v| v.as_str())
                 .map(PathBuf::from)
-            {
-                Some(dest) => match service.store().backup_segments(&dest) {
-                    Ok(report) => Response::ok(req.id, report),
-                    Err(err) => {
-                        let err = anyhow::Error::from(err);
-                        Response::err(req.id, classify(&err), format!("{err:#}"))
-                    }
-                },
-                None => Response::err(req.id, "invalid", "backup requires `dest` path"),
+            else {
+                return Response::err(id, "invalid", "backup requires `dest` path");
             };
-            write_response(&mut writer, &resp)?;
-            continue;
+            tokio::task::spawn_blocking(move || {
+                Ok(serde_json::to_value(
+                    service.store().backup_segments(&dest)?,
+                )?)
+            })
+            .await
+            .unwrap_or_else(|err| Err(err.into()))
         }
-        let resp = match service.dispatch(&req.method, req.params) {
-            Ok(result) => Response {
-                id: req.id,
-                ok: true,
-                result: Some(result),
-                error: None,
-            },
-            Err(err) => Response::err(req.id, classify(&err), format!("{err:#}")),
-        };
-        write_response(&mut writer, &resp)?;
+        _ => match service
+            .wait_for_async_read(&req.method, &req.params, principal.as_deref())
+            .await
+        {
+            Ok(()) => tokio::task::spawn_blocking(move || {
+                service.dispatch_with_principal(&req.method, req.params, principal.as_deref())
+            })
+            .await
+            .unwrap_or_else(|err| Err(err.into())),
+            Err(err) => Err(err),
+        },
+    };
+    match result {
+        Ok(result) => Response {
+            id,
+            ok: true,
+            result: Some(result),
+            error: None,
+        },
+        Err(err) => Response::err(id, classify(&err), format!("{err:#}")),
     }
-    Ok(())
-}
-
-fn write_response(writer: &mut UnixStream, resp: &Response) -> Result<()> {
-    use std::io::Write;
-    let mut line = serde_json::to_string(resp)?;
-    line.push('\n');
-    writer.write_all(line.as_bytes())?;
-    writer.flush()?;
-    Ok(())
 }
 
 fn classify(err: &anyhow::Error) -> &'static str {
@@ -421,13 +388,6 @@ fn classify(err: &anyhow::Error) -> &'static str {
 fn default_dir() -> Result<PathBuf> {
     let home = std::env::var_os("HOME").ok_or_else(|| anyhow!("set HOME or pass --dir"))?;
     Ok(PathBuf::from(home).join(".hivemind").join("store"))
-}
-
-fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
 }
 
 struct SocketGuard(PathBuf);
@@ -493,119 +453,60 @@ struct LoopbackHttpState {
     token_sha256: [u8; 32],
     principal: String,
     service: Arc<Service>,
-    last_activity: Arc<AtomicU64>,
-    clients: Arc<AtomicU64>,
+    clients: watch::Sender<usize>,
 }
 
-fn spawn_loopback_mcp_http(
-    addr: SocketAddr,
+fn loopback_router(
+    bound: SocketAddr,
     token: String,
     principal: String,
     service: Arc<Service>,
-    last_activity: Arc<AtomicU64>,
-    clients: Arc<AtomicU64>,
-    shutdown: Arc<AtomicBool>,
-) -> Result<(SocketAddr, thread::JoinHandle<()>)> {
-    let token_sha256: [u8; 32] = Sha256::digest(token.as_bytes()).into();
-    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<SocketAddr>>(1);
+    clients: watch::Sender<usize>,
+) -> Router {
+    let state = Arc::new(LoopbackHttpState {
+        token_sha256: Sha256::digest(token.as_bytes()).into(),
+        principal: principal.clone(),
+        service: service.clone(),
+        clients,
+    });
 
-    let handle = thread::Builder::new()
-        .name("hivemindd-mcp-http".into())
-        .spawn(move || {
-            let rt = match tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .enable_all()
-                .build()
-            {
-                Ok(rt) => rt,
-                Err(err) => {
-                    let _ = ready_tx.send(Err(err.into()));
-                    return;
-                }
-            };
-            rt.block_on(async move {
-                let listener = match tokio::net::TcpListener::bind(addr).await {
-                    Ok(l) => l,
-                    Err(err) => {
-                        let _ = ready_tx.send(Err(anyhow!("bind mcp-http {addr}: {err}")));
-                        return;
-                    }
-                };
-                let bound = match listener.local_addr() {
-                    Ok(b) => b,
-                    Err(err) => {
-                        let _ = ready_tx.send(Err(err.into()));
-                        return;
-                    }
-                };
+    let mcp = StreamableHttpService::new(
+        {
+            let service = Arc::clone(&service);
+            let principal = principal.clone();
+            move || {
+                Ok(HiveMcp::from_service_with_principal(
+                    Arc::clone(&service),
+                    principal.clone(),
+                ))
+            }
+        },
+        Arc::new(LocalSessionManager::default()),
+        StreamableHttpServerConfig::default().with_allowed_hosts([
+            "localhost".to_owned(),
+            "127.0.0.1".to_owned(),
+            "::1".to_owned(),
+            "[::1]".to_owned(),
+            bound.ip().to_string(),
+            format!("{}:{}", bound.ip(), bound.port()),
+            format!("localhost:{}", bound.port()),
+            format!("127.0.0.1:{}", bound.port()),
+            format!("[::1]:{}", bound.port()),
+        ]),
+    );
 
-                let state = Arc::new(LoopbackHttpState {
-                    token_sha256,
-                    principal: principal.clone(),
-                    service: Arc::clone(&service),
-                    last_activity,
-                    clients,
-                });
+    let protected = Router::new()
+        .route("/rpc", post(loopback_rpc))
+        .nest_service("/mcp", mcp)
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            require_loopback_bearer,
+        ));
 
-                let mcp = StreamableHttpService::new(
-                    {
-                        let service = Arc::clone(&service);
-                        let principal = principal.clone();
-                        move || {
-                            Ok(HiveMcp::from_service_with_principal(
-                                Arc::clone(&service),
-                                principal.clone(),
-                            ))
-                        }
-                    },
-                    Arc::new(LocalSessionManager::default()),
-                    StreamableHttpServerConfig::default().with_allowed_hosts([
-                        "localhost".to_owned(),
-                        "127.0.0.1".to_owned(),
-                        "::1".to_owned(),
-                        "[::1]".to_owned(),
-                        bound.ip().to_string(),
-                        format!("{}:{}", bound.ip(), bound.port()),
-                        format!("localhost:{}", bound.port()),
-                        format!("127.0.0.1:{}", bound.port()),
-                        format!("[::1]:{}", bound.port()),
-                    ]),
-                );
-
-                let protected = Router::new()
-                    .route("/rpc", post(loopback_rpc))
-                    .nest_service("/mcp", mcp)
-                    .layer(middleware::from_fn_with_state(
-                        Arc::clone(&state),
-                        require_loopback_bearer,
-                    ));
-
-                let app = Router::new()
-                    .route("/health", get(loopback_health))
-                    .merge(protected)
-                    .with_state(state);
-
-                let _ = ready_tx.send(Ok(bound));
-
-                let shutdown_signal = async move {
-                    while !shutdown.load(Ordering::Relaxed) {
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                    }
-                };
-                if let Err(err) = axum::serve(listener, app)
-                    .with_graceful_shutdown(shutdown_signal)
-                    .await
-                {
-                    warn!("mcp-http server error: {err:#}");
-                }
-            });
-        })
-        .context("spawn mcp-http thread")?;
-
-    let bound = ready_rx
-        .recv()
-        .map_err(|_| anyhow!("mcp-http thread exited before bind"))??;
-    Ok((bound, handle))
+    Router::new()
+        .route("/health", get(loopback_health))
+        .merge(protected)
+        .with_state(state)
 }
 
 async fn loopback_health(AxumState(state): AxumState<Arc<LoopbackHttpState>>) -> impl IntoResponse {
@@ -649,13 +550,7 @@ async fn require_loopback_bearer(
             .into_response();
     }
 
-    state.last_activity.store(now_secs(), Ordering::Relaxed);
-    let _guard = ClientGuard {
-        clients: Arc::clone(&state.clients),
-        last_activity: Arc::clone(&state.last_activity),
-    };
-    state.clients.fetch_add(1, Ordering::Relaxed);
-
+    let _guard = ClientGuard::new(&state.clients);
     request.extensions_mut().insert(AuthIdentity {
         principal: state.principal.clone(),
         bootstrap: false,
@@ -696,35 +591,45 @@ async fn loopback_rpc(
             }
         }
     }
-    if req.method == "backup" {
-        let resp = match params
-            .get("dest")
-            .and_then(|v| v.as_str())
-            .map(PathBuf::from)
-        {
-            Some(dest) => match state.service.store().backup_segments(&dest) {
-                Ok(report) => Response::ok(req.id, report),
-                Err(err) => {
-                    let err = anyhow::Error::from(err);
-                    Response::err(req.id, classify(&err), format!("{err:#}"))
-                }
-            },
-            None => Response::err(req.id, "invalid", "backup requires `dest` path"),
-        };
-        return Json(resp);
+    Json(
+        dispatch_request(
+            state.service.clone(),
+            Request { params, ..req },
+            Some(state.principal.clone()),
+        )
+        .await,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn frame_timeout_starts_only_after_the_first_byte() {
+        let (mut writer, stream) = tokio::io::duplex(64);
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        let frame_timeout = Duration::from_millis(20);
+        assert!(
+            timeout(
+                Duration::from_millis(50),
+                read_frame(&mut reader, &mut line, frame_timeout)
+            )
+            .await
+            .is_err()
+        );
+        writer.write_all(b"{").await.unwrap();
+        let err = timeout(
+            Duration::from_secs(2),
+            read_frame(&mut reader, &mut line, frame_timeout),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("timed out reading partial request")
+        );
     }
-    let resp =
-        match state
-            .service
-            .dispatch_with_principal(&req.method, params, Some(&state.principal))
-        {
-            Ok(result) => Response {
-                id: req.id,
-                ok: true,
-                result: Some(result),
-                error: None,
-            },
-            Err(err) => Response::err(req.id, classify(&err), format!("{err:#}")),
-        };
-    Json(resp)
 }

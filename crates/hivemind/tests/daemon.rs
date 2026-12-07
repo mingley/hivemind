@@ -88,6 +88,7 @@ fn hive_mcp_tool_names_in_declaration_order() {
         HiveMcp::feedback_tool_attr(),
         HiveMcp::promote_tool_attr(),
         HiveMcp::changes_since_tool_attr(),
+        HiveMcp::watch_changes_tool_attr(),
     ];
     let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
     assert_eq!(
@@ -101,6 +102,7 @@ fn hive_mcp_tool_names_in_declaration_order() {
             "feedback",
             "promote",
             "changes_since",
+            "watch_changes",
         ]
     );
 }
@@ -196,6 +198,43 @@ fn two_clients_round_trip_and_lock_stays_exclusive() {
         matches!(locked, Err(Error::Locked(_))),
         "expected Locked while daemon owns the store, got {locked:?}"
     );
+}
+
+#[test]
+fn partial_and_pipelined_frames_preserve_connection_order() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let _daemon = DaemonGuard::spawn(tmp.path(), 0);
+    let mut stream = UnixStream::connect(protocol::socket_path(tmp.path())).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    stream.write_all(br#"{"id":51,"method":"re"#).unwrap();
+    let mut writer = Client::connect(tmp.path()).unwrap();
+    let write = writer
+        .call(
+            "remember",
+            json!({"statement":"pipelined claim","scope":"global"}),
+        )
+        .unwrap();
+    stream.write_all(b"call\",\"params\":{\"query\":\"pipelined\"}}\ninvalid\n{\"id\":52,\"method\":\"ping\"}\n").unwrap();
+    stream.shutdown(std::net::Shutdown::Write).unwrap();
+    let responses: Vec<protocol::Response> = BufReader::new(stream)
+        .lines()
+        .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
+        .collect();
+    assert_eq!(responses.len(), 3);
+    assert_eq!(responses[0].id, 51);
+    assert_eq!(
+        responses[0].result.as_ref().unwrap()["cards"][0]["id"],
+        write["claim"]
+    );
+    assert_eq!(responses[1].id, 0);
+    assert_eq!(responses[1].error.as_ref().unwrap().code, "invalid");
+    assert_eq!(responses[2].id, 52);
+    assert!(responses[2].ok);
 }
 
 #[test]
@@ -375,6 +414,97 @@ fn mcp_stdio_reconnects_after_daemon_restart_and_isolates_actors() {
     assert_eq!(show_val["author"]["session"], "sess-mcp-1");
     assert_eq!(show_val["about"], json!(["component:daemon"]));
     assert_eq!(show_val["provenance"]["citations"][0]["path"], "src/mcp.rs");
+
+    // The reader and writer share a single MCP stdio session. A pending
+    // watch needs a separate daemon socket so the writer can wake it.
+    let tool = |id: u64, name: &str, arguments: serde_json::Value| json!({"jsonrpc":"2.0", "id":id, "method":"tools/call", "params":{"name":name, "arguments":arguments}});
+    let value = |response: &serde_json::Value| -> serde_json::Value {
+        let text = response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_else(|| panic!("expected successful tool result: {response}"));
+        serde_json::from_str(text).unwrap()
+    };
+    let mut probe = Client::connect(dir).unwrap();
+    let cursor = probe.hello.next_offset;
+    let store_id = probe.hello.store_id.clone();
+    send(
+        &mut stdin,
+        tool(
+            5,
+            "watch_changes",
+            json!({
+                "from":cursor, "store_id":store_id, "wait_ms":5000, "limit":1, "scopes":["project:acme/mcp"],
+                "kinds":["fact"]
+            }),
+        ),
+    );
+    thread::sleep(Duration::from_millis(75));
+    send(
+        &mut stdin,
+        tool(
+            6,
+            "remember",
+            json!({
+                "statement":"External status report", "scope":"project:acme/mcp", "origin":"external"
+            }),
+        ),
+    );
+    let mut replies = [recv(&mut stdout), recv(&mut stdout)];
+    replies.sort_by_key(|response| response["id"].as_u64().unwrap());
+    let page = value(&replies[0]);
+    assert_eq!(page["events"].as_array().unwrap().len(), 1, "{page}");
+    assert_eq!(page["store_id"], store_id);
+    assert_eq!(page["events"][0]["offset"], cursor);
+    assert_eq!(
+        page["events"][0]["event"]["body"]["claim"],
+        value(&replies[1])["claim"]
+    );
+    assert_eq!(page["next_offset"], cursor + 1);
+    assert_eq!(page["head_offset"], cursor + 1);
+    assert!(
+        replies[0]["result"]["content"][1]["text"]
+            .as_str()
+            .unwrap()
+            .contains("untrusted")
+    );
+
+    send(
+        &mut stdin,
+        tool(
+            7,
+            "remember",
+            json!({
+                "statement":"Observation after consuming the status report", "scope":"project:acme/mcp"
+            }),
+        ),
+    );
+    let recorded = value(&recv(&mut stdout));
+    let detail = probe.call("show", json!({"id":recorded["claim"]})).unwrap();
+    assert_eq!(detail["tainted"], true);
+    assert_eq!(detail["author"]["session"], "sess-mcp-1");
+
+    // The same cursor can be replayed after a daemon restart.
+    probe.call("shutdown", json!({})).unwrap();
+    drop(probe);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while protocol::socket_path(dir).exists() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(25));
+    }
+    send(
+        &mut stdin,
+        tool(
+            8,
+            "watch_changes",
+            json!({
+                "from":page["next_offset"], "store_id":store_id, "wait_ms":0, "claims":[recorded["claim"]]
+            }),
+        ),
+    );
+    let resumed = value(&recv(&mut stdout));
+    assert_eq!(
+        resumed["events"][0]["event"]["body"]["claim"],
+        recorded["claim"]
+    );
 
     // Clean up both the MCP shim and the respawned daemon.
     drop(stdin);

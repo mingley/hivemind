@@ -14,8 +14,8 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1.0.104"
 clap = { version = "4.6.7", features = ["derive", "env"] }
-hivemind-core = { version = "0.3.0-dev.1", path = "../hivemind-core" }
-hivemind-engine = { version = "0.3.0-dev.1", path = "../hivemind-engine" }
+hivemind-core = { version = "0.3.0-dev.2", path = "../hivemind-core" }
+hivemind-engine = { version = "0.3.0-dev.2", path = "../hivemind-engine" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 serde_yaml = "0.9.34"

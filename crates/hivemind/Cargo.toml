@@ -31,16 +31,19 @@ base64 = "0.22.1"
 blake3 = "1.8.7"
 clap = { version = "4.6.7", features = ["derive", "env"] }
 getrandom = "0.3.4"
-hivemind-core = { version = "0.3.0-dev.1", path = "../hivemind-core" }
-hivemind-engine = { version = "0.3.0-dev.1", path = "../hivemind-engine" }
+hivemind-core = { version = "0.3.0-dev.2", path = "../hivemind-core" }
+hivemind-engine = { version = "0.3.0-dev.2", path = "../hivemind-engine", features = ["async-notify"] }
 prost = "0.14.5"
+reqwest = { version = "0.12.28", default-features = false, features = ["json", "rustls-tls"] }
 # Official MCP Rust SDK; transport-io = stdio, streamable-http-server = MCP over HTTP.
 rmcp = { version = "3.9.0", features = ["server", "transport-io", "transport-streamable-http-server"] }
+rustix = { version = "1.1", features = ["fs", "process"] }
 schemars = "1.2.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.10.9"
 thiserror = "2.0.21"
+tempfile = "3.27.0"
 tokio = { version = "1.49.0", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tonic = "0.14.9"
 tonic-prost = "0.14.9"
@@ -55,7 +58,5 @@ tonic-prost-build = "0.14.9"
 workspace = true
 
 [dev-dependencies]
-reqwest = { version = "0.12.28", default-features = false, features = ["json", "rustls-tls"] }
-tempfile = "3.27.0"
 tokio = { version = "1.49.0", features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }
 tonic = "0.14.9"

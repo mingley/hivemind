@@ -101,7 +101,7 @@ fn controlled_hivemind_records_measured_and_estimated_categories() {
 
     assert!(run.ledger.memory_attributable_tokens() > 0);
     assert!(run.ledger.measured_tokens() > run.ledger.estimated_tokens());
-    assert_eq!(hivemind_mcp_tools().len(), 8);
+    assert_eq!(hivemind_mcp_tools().len(), 9);
 }
 
 #[test]

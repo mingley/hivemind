@@ -13,8 +13,17 @@ use tempfile::tempdir;
 use tonic::Request;
 use tonic::metadata::MetadataValue;
 
+fn authorized<T>(payload: T, token: &str) -> Request<T> {
+    let mut request = Request::new(payload);
+    request.metadata_mut().insert(
+        "authorization",
+        MetadataValue::try_from(format!("Bearer {token}")).unwrap(),
+    );
+    request
+}
+
 #[tokio::test]
-async fn grpc_hello_and_rpc_with_bearer() {
+async fn grpc_rpc_and_resumable_watch_with_bearer() {
     let root = tempdir().unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -56,14 +65,14 @@ async fn grpc_hello_and_rpc_with_bearer() {
         .await
         .unwrap();
 
-    let mut hello = Request::new(grpc::pb::HelloRequest {
+    let hello = grpc::pb::HelloRequest {
         tenant: "acme".into(),
-    });
-    hello.metadata_mut().insert(
-        "authorization",
-        MetadataValue::try_from(format!("Bearer {token}")).unwrap(),
-    );
-    let resp = client.hello(hello).await.unwrap().into_inner();
+    };
+    let resp = client
+        .hello(authorized(hello, &token))
+        .await
+        .unwrap()
+        .into_inner();
     assert!(resp.json.contains("acme") || resp.json.contains("ok") || !resp.json.is_empty());
 
     let body = grpc::pb::RpcRequest {
@@ -78,14 +87,7 @@ async fn grpc_hello_and_rpc_with_bearer() {
         })
         .to_string(),
     };
-    let rpc = || {
-        let mut request = Request::new(body.clone());
-        request.metadata_mut().insert(
-            "authorization",
-            MetadataValue::try_from(format!("Bearer {token}")).unwrap(),
-        );
-        request
-    };
+    let rpc = || authorized(body.clone(), &token);
     let remembered = client.rpc(rpc()).await.unwrap().into_inner();
     assert!(
         remembered.json.contains("offset") || remembered.json.contains("claim"),
@@ -95,6 +97,99 @@ async fn grpc_hello_and_rpc_with_bearer() {
     assert_eq!(
         client.rpc(rpc()).await.unwrap_err().code(),
         tonic::Code::AlreadyExists
+    );
+
+    let receipt: serde_json::Value = serde_json::from_str(&remembered.json).unwrap();
+    let watch = grpc::pb::WatchChangesRequest {
+        tenant: "acme".into(),
+        scopes: vec!["project:acme/api".into()],
+        kinds: vec!["fact".into()],
+        claims: vec![receipt["claim"].as_str().unwrap().into()],
+        ..Default::default()
+    };
+    assert_eq!(
+        client
+            .watch_changes(watch.clone())
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::Unauthenticated
+    );
+    let page = client
+        .watch_changes(authorized(watch.clone(), &token))
+        .await
+        .unwrap()
+        .into_inner();
+    let page: serde_json::Value = serde_json::from_str(&page.json).unwrap();
+    assert_eq!(
+        page["events"][0]["event"]["body"]["claim"],
+        receipt["claim"]
+    );
+    assert_eq!(page["next_offset"], 1);
+    assert_eq!(page["head_offset"], 1);
+    let invalid = grpc::pb::WatchChangesRequest {
+        wait_ms: 20_001,
+        ..watch
+    };
+    assert_eq!(
+        client
+            .watch_changes(authorized(invalid, &token))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::InvalidArgument
+    );
+
+    let next = grpc::pb::WatchChangesRequest {
+        tenant: "acme".into(),
+        from: page["next_offset"].as_u64().unwrap(),
+        store_id: page["store_id"].as_str().unwrap().into(),
+        wait_ms: 2000,
+        session: "grpc-session".into(),
+        ..Default::default()
+    };
+    let mut writer = client.clone();
+    let (page, receipt) = tokio::join!(client.watch_changes(authorized(next, &token)), async {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let remember = grpc::pb::RpcRequest {
+            tenant: "acme".into(),
+            method: "remember".into(),
+            params_json: serde_json::json!({"statement":"wake the watch","scope":"global","origin":"external"})
+                .to_string(),
+        };
+        writer.rpc(authorized(remember, &token)).await
+    });
+    let page: serde_json::Value = serde_json::from_str(&page.unwrap().into_inner().json).unwrap();
+    let receipt: serde_json::Value =
+        serde_json::from_str(&receipt.unwrap().into_inner().json).unwrap();
+    assert_eq!(
+        page["events"][0]["event"]["body"]["claim"],
+        receipt["claim"]
+    );
+    assert_eq!(page["next_offset"], 2);
+
+    // The authenticated reader consumed external material on its typed watch.
+    // Its next write must carry the resulting provenance through the JSON RPC.
+    let followup = grpc::pb::RpcRequest {
+        tenant: "acme".into(),
+        method: "remember".into(),
+        params_json: serde_json::json!({"statement":"follow-up","scope":"global","actor":{"session":"grpc-session"}}).to_string(),
+    };
+    client.rpc(authorized(followup, &token)).await.unwrap();
+    let tail = grpc::pb::WatchChangesRequest {
+        tenant: "acme".into(),
+        from: 2,
+        ..Default::default()
+    };
+    let tail = client
+        .watch_changes(authorized(tail, &token))
+        .await
+        .unwrap()
+        .into_inner();
+    let tail: serde_json::Value = serde_json::from_str(&tail.json).unwrap();
+    assert_eq!(
+        tail["events"][0]["event"]["body"]["data"]["provenance"]["origin"],
+        "external"
     );
 
     serve.abort();

@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow};
@@ -13,13 +13,16 @@ use hivemind_core::{
     Method, Origin, Outcome, RetractReason, Scope, Timestamp, consumption_taints_session,
     session_taint_key,
 };
-use hivemind_engine::{
-    BriefRequest, ChangesFilter, DEFAULT_EXPAND_TOP, Query, RecordedWindow, Store,
-};
+use hivemind_engine::{BriefRequest, DEFAULT_EXPAND_TOP, Query, RecordedWindow, Store};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::protocol::{Hello, PROTOCOL, RECALL_BY_TIME, REMEMBER_IF_ABSENT_ABOUT};
+
+mod feed;
+pub use feed::{DEFAULT_WATCH_LIMIT, MAX_WATCH_LIMIT, MAX_WATCH_WAIT_MS};
+
+const MIN_OFFSET_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct ActorParams {
@@ -40,7 +43,8 @@ pub struct ChangesFilterParams {
 /// Shared service over an open store.
 #[derive(Debug)]
 pub struct Service {
-    store: Store,
+    store: Arc<Store>,
+    async_feed_reads: Arc<tokio::sync::Semaphore>,
     version: String,
     // A multi-tenant server has no client-owned checkout to read.
     local_workspace: bool,
@@ -51,7 +55,8 @@ pub struct Service {
 impl Service {
     pub fn new(store: Store) -> Self {
         Self {
-            store,
+            store: Arc::new(store),
+            async_feed_reads: Arc::new(tokio::sync::Semaphore::new(8)),
             version: env!("CARGO_PKG_VERSION").to_owned(),
             local_workspace: true,
             session_taint: Mutex::new(HashSet::new()),
@@ -87,14 +92,62 @@ impl Service {
         self.dispatch_with_principal(method, params, None)
     }
 
-    /// Shared-service dispatch: when `principal` is set, it overrides any
-    /// client-supplied / env TOFU actor principal (token subject wins).
-    pub fn dispatch_with_principal(
+    /// Async transports park idle change-feed requests until the applied offset advances.
+    pub async fn dispatch_async_with_principal(
         &self,
         method: &str,
         params: Value,
         principal: Option<&str>,
     ) -> Result<Value> {
+        if method == "watch_changes" {
+            self.watch_changes_async(force_actor_principal(params, principal))
+                .await
+        } else {
+            self.wait_for_async_read(method, &params, principal).await?;
+            self.dispatch_with_principal(method, params, principal)
+        }
+    }
+
+    /// Park a future-offset read without occupying a runtime or blocking-pool
+    /// worker needed by the writer. The ordinary read path rechecks the head.
+    pub(crate) async fn wait_for_async_read(
+        &self,
+        method: &str,
+        params: &Value,
+        principal: Option<&str>,
+    ) -> Result<()> {
+        let Some(min) = params.get("min_offset").and_then(Value::as_u64) else {
+            return Ok(());
+        };
+        if !matches!(method, "recall" | RECALL_BY_TIME | "show" | "brief")
+            || self.store.next_offset() > min
+        {
+            return Ok(());
+        }
+        // Reject malformed reads in the same order as synchronous dispatch,
+        // without delaying their error until an unrelated write arrives.
+        self.check_workspace(method, params)?;
+        let params = force_actor_principal(params.clone(), principal);
+        match method {
+            "show" => {
+                ShowParams::deserialize(&params)?;
+            }
+            "brief" => {
+                BriefParams::deserialize(&params)?;
+            }
+            _ => {
+                RecallParams::deserialize(&params)?;
+            }
+        }
+        let mut offsets = self.store.subscribe_offsets();
+        let _ =
+            tokio::time::timeout(MIN_OFFSET_TIMEOUT, offsets.wait_for(|&head| head > min)).await;
+        self.store
+            .wait_for_offset(min, Duration::ZERO)
+            .context("waiting for min_offset")
+    }
+
+    fn check_workspace(&self, method: &str, params: &Value) -> Result<()> {
         if !self.local_workspace
             && matches!(method, "brief" | "show")
             && params
@@ -106,10 +159,19 @@ impl Service {
             )
             .into());
         }
-        let params = match principal {
-            Some(p) => force_actor_principal(params, p),
-            None => params,
-        };
+        Ok(())
+    }
+
+    /// Shared-service dispatch: when `principal` is set, it overrides any
+    /// client-supplied / env TOFU actor principal (token subject wins).
+    pub fn dispatch_with_principal(
+        &self,
+        method: &str,
+        params: Value,
+        principal: Option<&str>,
+    ) -> Result<Value> {
+        self.check_workspace(method, &params)?;
+        let params = force_actor_principal(params, principal);
         match method {
             "hello" | "ping" => Ok(serde_json::to_value(self.hello())?),
             "remember" | REMEMBER_IF_ABSENT_ABOUT => self.remember(method, params),
@@ -127,6 +189,7 @@ impl Service {
             "lease_release" => self.lease_release(params),
             "lease_show" => self.lease_show(params),
             "changes_since" => self.changes_since(params),
+            "watch_changes" => self.watch_changes(params),
             "put" => self.put(params),
             "stats" => Ok(serde_json::to_value(self.store.stats())?),
             other => Err(anyhow!("unknown method `{other}`")),
@@ -176,7 +239,7 @@ impl Service {
     fn wait_if_needed(&self, min_offset: Option<u64>) -> Result<()> {
         if let Some(min) = min_offset {
             self.store
-                .wait_for_offset(min, Duration::from_secs(5))
+                .wait_for_offset(min, MIN_OFFSET_TIMEOUT)
                 .context("waiting for min_offset")?;
         }
         Ok(())
@@ -466,32 +529,6 @@ impl Service {
             Ok(serde_json::to_value(self.store.leases())?)
         }
     }
-
-    fn changes_since(&self, params: Value) -> Result<Value> {
-        let p: ChangesParams = serde_json::from_value(params)?;
-        let claims = p
-            .filter
-            .as_ref()
-            .and_then(|f| f.claims.as_ref())
-            .map(|ids| resolve_many(&self.store, ids))
-            .transpose()?;
-        let filter = ChangesFilter {
-            scopes: p.filter.as_ref().and_then(|f| f.scopes.clone()),
-            claims,
-            kinds: p.filter.as_ref().and_then(|f| f.kinds.clone()),
-        };
-        let events = self
-            .store
-            .changes_since(p.from, p.limit.unwrap_or(100), &filter)?;
-        let rows: Vec<Value> = events
-            .into_iter()
-            .map(|(offset, event)| json!({ "offset": offset, "event": event }))
-            .collect();
-        Ok(json!({
-            "events": rows,
-            "next_offset": self.store.next_offset(),
-        }))
-    }
 }
 
 fn ctx_map(pairs: Vec<(String, String)>) -> Context {
@@ -687,15 +724,11 @@ struct LeaseShowParams {
     work_item: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
-struct ChangesParams {
-    from: u64,
-    limit: Option<usize>,
-    filter: Option<ChangesFilterParams>,
-}
-
 /// Overwrite `params.actor.principal` so shared-path clients cannot spoof identity.
-fn force_actor_principal(mut params: Value, principal: &str) -> Value {
+fn force_actor_principal(mut params: Value, principal: Option<&str>) -> Value {
+    let Some(principal) = principal else {
+        return params;
+    };
     let actor = params
         .as_object_mut()
         .map(|obj| obj.entry("actor").or_insert_with(|| json!({})));

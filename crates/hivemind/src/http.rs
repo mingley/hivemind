@@ -211,6 +211,7 @@ pub async fn serve(args: ServeArgs) -> Result<()> {
         .route("/v1/tenants/{tenant}/hello", get(tenant_hello))
         .route("/v1/tenants/{tenant}/rpc", post(tenant_rpc))
         .route("/v1/tenants/{tenant}/changes", get(tenant_changes))
+        .route("/v1/tenants/{tenant}/watch", get(tenant_watch))
         .route("/v1/tenants/{tenant}/backup", post(tenant_backup))
         .nest_service("/mcp", mcp)
         .layer(middleware::from_fn_with_state(
@@ -666,7 +667,8 @@ async fn tenant_rpc(
     state.check_access(&identity, &tenant)?;
     let service = state.service_for(&tenant)?;
     let value = service
-        .dispatch_with_principal(&body.method, body.params, Some(&identity.principal))
+        .dispatch_async_with_principal(&body.method, body.params, Some(&identity.principal))
+        .await
         .map_err(ApiError::from)?;
     obs::set_log_offset(&tenant, service.store().next_offset());
     Ok(Json(value))
@@ -693,9 +695,51 @@ async fn tenant_changes(
     state.check_access(&identity, &tenant)?;
     let service = state.service_for(&tenant)?;
     let value = service
-        .dispatch("changes_since", json!({ "from": q.from, "limit": q.limit }))
+        .dispatch_async_with_principal(
+            "changes_since",
+            json!({ "from": q.from, "limit": q.limit }),
+            Some(&identity.principal),
+        )
+        .await
         .map_err(ApiError::from)?;
     Ok(Json(value))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WatchQuery {
+    from: u64,
+    limit: Option<usize>,
+    #[serde(default)]
+    wait_ms: u64,
+    store_id: Option<String>,
+    scope: Option<String>,
+    kind: Option<String>,
+    session: Option<String>,
+}
+
+async fn tenant_watch(
+    State(state): State<Arc<AppState>>,
+    Extension(identity): Extension<AuthIdentity>,
+    AxumPath(tenant): AxumPath<String>,
+    Query(q): Query<WatchQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    state.check_access(&identity, &tenant)?;
+    let service = state.service_for(&tenant)?;
+    let params = json!({
+        "from": q.from, "limit": q.limit,
+        "wait_ms": q.wait_ms, "store_id": q.store_id,
+        "filter": {"scopes": q.scope.map(|s| [s]), "kinds": q.kind.map(|k| [k])},
+        "actor": {"session": q.session},
+    });
+    let page = service
+        .dispatch_async_with_principal("watch_changes", params, Some(&identity.principal))
+        .await
+        .map_err(ApiError::from)?;
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(page),
+    ))
 }
 
 #[derive(Debug, Deserialize)]
