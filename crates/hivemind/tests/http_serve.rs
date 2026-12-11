@@ -1773,6 +1773,31 @@ async fn watch_cli_reads_an_authenticated_remote_tenant() {
     );
     let machine_page: serde_json::Value = serde_json::from_slice(&machine.stdout).unwrap();
     assert_eq!(machine_page["events"], page["events"]);
+    let caught_up = tokio::process::Command::new(env!("CARGO_BIN_EXE_hivemind"))
+        .env("HIVEMIND_TOKEN", &access)
+        .args([
+            "watch",
+            "--remote",
+            &base,
+            "--tenant",
+            "acme",
+            "--catch-up",
+            "--claim",
+            receipt["claim"].as_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        caught_up.status.success(),
+        "{}",
+        String::from_utf8_lossy(&caught_up.stderr)
+    );
+    let history: serde_json::Value = serde_json::from_slice(&caught_up.stdout).unwrap();
+    assert_eq!(history["events"].as_array().unwrap().len(), 1);
+    assert_eq!(history["events"][0]["offset"], receipt["offset"]);
+    assert_eq!(history["next_offset"], 2);
     let denied = watch("wrong-bearer")
         .env("HIVEMIND_OAUTH_CLIENT_SECRET", "client-secret")
         .output()
@@ -1783,6 +1808,59 @@ async fn watch_cli_reads_an_authenticated_remote_tenant() {
     assert!(error.contains("401"), "{error}");
     assert!(!error.contains("wrong-bearer"));
     server.abort();
+}
+
+#[tokio::test]
+async fn catch_up_crosses_empty_pages_and_leaves_concurrent_appends_for_resume() {
+    use axum::{Json, Router, extract::Query, routing::get};
+    use std::collections::HashMap;
+
+    let hello = || async {
+        Json(
+            json!({"protocol":"hivemind-socket-v1","version":"test","store_id":"demo","next_offset":1025}),
+        )
+    };
+    let watch = |Query(q): Query<HashMap<String, String>>| async move {
+        assert_eq!(q["wait_ms"], "0");
+        assert_eq!(q["store_id"], "demo");
+        match q["from"].as_str() {
+            "0" => {
+                Json(json!({"store_id":"demo","events":[],"next_offset":1024,"head_offset":1025}))
+            }
+            "1024" => Json(json!({"store_id":"demo","events":[
+                {"offset":1024,"event":{}},{"offset":1025,"event":{}}
+            ],"next_offset":1026,"head_offset":1026})),
+            _ => panic!("read past the initial head"),
+        }
+    };
+    let app = Router::new()
+        .route("/v1/tenants/default/hello", get(hello))
+        .route("/v1/tenants/default/watch", get(watch));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async { axum::serve(listener, app).await.unwrap() });
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_hivemind"))
+        .env("HIVEMIND_TOKEN", "test-token")
+        .args(["watch", "--remote", &base, "--catch-up", "--json"])
+        .output()
+        .await
+        .unwrap();
+    server.abort();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let pages: Vec<serde_json::Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(pages.len(), 2);
+    assert_eq!(pages[0]["next_offset"], 1024);
+    assert_eq!(pages[1]["events"], json!([{"offset":1024,"event":{}}]));
+    assert_eq!(pages[1]["next_offset"], 1025);
+    assert_eq!(pages[1]["head_offset"], 1026);
 }
 
 #[tokio::test]

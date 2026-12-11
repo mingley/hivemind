@@ -102,7 +102,7 @@ enum Command {
     },
     /// Print events from the log as JSON lines (the change feed).
     Log(LogArgs),
-    /// Stream new changes as JSON lines. With --json, emit pages with resumable cursors.
+    /// Stream changes or catch up and exit with --catch-up. Use --json for resumable pages.
     Watch(watch_cli::WatchArgs),
     /// Print store statistics.
     Stats,

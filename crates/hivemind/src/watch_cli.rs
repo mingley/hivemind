@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 #[derive(Args, Debug)]
 pub(super) struct WatchArgs {
-    /// First offset to read, inclusive. Defaults to the current end of the log.
+    /// First offset to read, inclusive. Defaults to the log end, or 0 with --catch-up.
     #[arg(long)]
     from: Option<u64>,
     /// Require this store identity when resuming a saved next_offset.
@@ -27,15 +27,21 @@ pub(super) struct WatchArgs {
     /// Only changes for claims of this kind, e.g. decision or handoff.
     #[arg(long)]
     kind: Option<ClaimKind>,
+    /// Only events whose primary claim matches this ID or unique prefix.
+    #[arg(long)]
+    claim: Option<String>,
     /// Maximum events per page (1 to 256).
     #[arg(long, default_value_t = DEFAULT_WATCH_LIMIT)]
     limit: usize,
     /// Maximum wait for each page, in milliseconds (0 to 20000). Use 0 with --once to poll.
-    #[arg(long, default_value_t = MAX_WATCH_WAIT_MS)]
+    #[arg(long, default_value_t = MAX_WATCH_WAIT_MS, default_value_if("catch_up", "true", "0"))]
     wait_ms: u64,
     /// Return after one page, including an empty page on timeout.
     #[arg(long)]
     once: bool,
+    /// Read all pages up to the log end observed on connection, then exit without waiting.
+    #[arg(long, conflicts_with = "once")]
+    catch_up: bool,
     /// Shared server base URL. Set HIVEMIND_TOKEN for a fixed bearer, or
     /// HIVEMIND_OAUTH_CLIENT_SECRET for automatic token renewal. Override the
     /// default hivemind-cli client with HIVEMIND_OAUTH_CLIENT_ID.
@@ -75,8 +81,12 @@ pub(super) fn run(
         "--wait-ms must be 0 to {MAX_WATCH_WAIT_MS}"
     );
     ensure!(
-        args.wait_ms > 0 || args.once,
-        "use --once for an immediate poll, or set --wait-ms above zero to stream"
+        args.wait_ms > 0 || args.once || args.catch_up,
+        "use --once or --catch-up for immediate reads, or set --wait-ms above zero to stream"
+    );
+    ensure!(
+        !args.catch_up || args.wait_ms == 0,
+        "--catch-up requires --wait-ms 0"
     );
     if let Some(base) = &args.remote {
         return run_remote(base, args, json_pages, actor.session.as_deref());
@@ -98,6 +108,7 @@ pub(super) fn run(
             "filter": {
                 "scopes": args.scope.as_ref().map(std::slice::from_ref),
                 "kinds": args.kind.as_ref().map(std::slice::from_ref),
+                "claims": args.claim.as_ref().map(std::slice::from_ref),
             },
         });
         Ok(serde_json::from_value(
@@ -118,11 +129,18 @@ fn follow(
             .is_none_or(|id| *id == hello.store_id),
         "saved cursor belongs to a different store"
     );
-    let mut from = args.from.unwrap_or(hello.next_offset);
+    let mut from = args
+        .from
+        .unwrap_or(if args.catch_up { 0 } else { hello.next_offset });
+    ensure!(
+        !args.catch_up || from <= hello.next_offset,
+        "watch cursor {from} is ahead of the store head {}",
+        hello.next_offset
+    );
     eprintln!("watching store {} from offset {from}", hello.store_id);
     let mut out = io::stdout().lock();
     loop {
-        let page = read_page(from, &hello.store_id).with_context(|| {
+        let mut page = read_page(from, &hello.store_id).with_context(|| {
             format!(
                 "watch stopped at --from {from} --store-id {}",
                 hello.store_id
@@ -133,7 +151,8 @@ fn follow(
             "store identity changed during watch"
         );
         ensure!(
-            (from..=page.head_offset).contains(&page.next_offset),
+            (from..=page.head_offset).contains(&page.next_offset)
+                && (page.next_offset > from || from == page.head_offset),
             "invalid watch cursor in server response"
         );
         let mut next_row = from;
@@ -144,6 +163,18 @@ fn follow(
             );
             next_row = row.offset + 1;
         }
+        if args.catch_up {
+            ensure!(
+                page.head_offset >= hello.next_offset,
+                "store head moved backwards during catch-up"
+            );
+            // A concurrent append can land on the final page. Leave it for
+            // the next run and keep the server's observed head visible.
+            if page.next_offset > hello.next_offset {
+                page.events.retain(|row| row.offset < hello.next_offset);
+                page.next_offset = hello.next_offset;
+            }
+        }
         if json_pages {
             write_line(&mut out, &page)?;
         } else {
@@ -151,7 +182,7 @@ fn follow(
                 write_line(&mut out, row)?;
             }
         }
-        if args.once {
+        if args.once || (args.catch_up && page.next_offset == hello.next_offset) {
             return Ok(());
         }
         from = page.next_offset;
@@ -222,6 +253,9 @@ fn run_remote(raw: &str, args: &WatchArgs, json_pages: bool, session: Option<&st
         }
         if let Some(kind) = &args.kind {
             query.append_pair("kind", &kind.to_string());
+        }
+        if let Some(claim) = &args.claim {
+            query.append_pair("claim", claim);
         }
         if let Some(session) = session {
             query.append_pair("session", session);

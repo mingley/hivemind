@@ -715,6 +715,7 @@ struct WatchQuery {
     store_id: Option<String>,
     scope: Option<String>,
     kind: Option<String>,
+    claim: Option<String>,
     session: Option<String>,
 }
 
@@ -729,7 +730,11 @@ async fn tenant_watch(
     let params = json!({
         "from": q.from, "limit": q.limit,
         "wait_ms": q.wait_ms, "store_id": q.store_id,
-        "filter": {"scopes": q.scope.map(|s| [s]), "kinds": q.kind.map(|k| [k])},
+        "filter": {
+            "scopes": q.scope.map(|s| [s]),
+            "kinds": q.kind.map(|k| [k]),
+            "claims": q.claim.map(|id| [id]),
+        },
         "actor": {"session": q.session},
     });
     let page = service

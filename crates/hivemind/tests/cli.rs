@@ -288,6 +288,71 @@ fn hook_infers_scope_without_payload_cwd_and_budgets_the_injected_text() {
 }
 
 #[test]
+fn catch_up_pages_through_one_claim_and_resumes_at_the_scanned_end() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let remember = |text: &str| {
+        json(hivemind(dir).args([
+            "remember",
+            text,
+            "--scope",
+            "project:demo",
+            "--kind",
+            "decision",
+        ]))
+    };
+    let claim = remember("Track this decision");
+    let id = claim["claim"].as_str().unwrap();
+    remember("Another decision");
+    run(hivemind(dir).args(["invalidate", id, "--reason", "Changed plan"]));
+    remember("Unrelated tail");
+
+    let catch_up = || {
+        let mut cmd = hivemind(dir);
+        cmd.env("HIVEMIND_IDLE_TIMEOUT", "5").args([
+            "watch",
+            "--catch-up",
+            "--claim",
+            id,
+            "--limit",
+            "1",
+            "--json",
+        ]);
+        cmd
+    };
+    let pages: Vec<serde_json::Value> = run(&mut catch_up())
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(pages.len(), 3);
+    assert_eq!(pages[0]["events"][0]["offset"], 0);
+    assert_eq!(pages[0]["next_offset"], 1);
+    assert_eq!(pages[1]["events"][0]["offset"], 2);
+    assert_eq!(pages[1]["next_offset"], 3);
+    assert_eq!(pages[2]["events"], serde_json::json!([]));
+    assert_eq!(pages[2]["next_offset"], 4);
+    let store_id = pages[2]["store_id"].as_str().unwrap();
+    let idle = run(catch_up().args(["--from", "4", "--store-id", store_id]));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&idle).unwrap(),
+        pages[2]
+    );
+    assert!(!catch_up().arg("--once").output().unwrap().status.success());
+    assert!(
+        !catch_up()
+            .args(["--from", "5"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    hivemind::client::Client::connect(dir)
+        .unwrap()
+        .call("shutdown", serde_json::json!({}))
+        .unwrap();
+}
+
+#[test]
 fn watch_starts_a_shared_daemon_and_resumes_from_the_scanned_cursor() {
     use std::io::BufRead;
     use std::process::Stdio;
