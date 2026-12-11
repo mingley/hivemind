@@ -35,7 +35,7 @@ use crate::lexical::DEFAULT_MAX_TERMS;
 use crate::log::{DEFAULT_SEGMENT_BYTES, Durability, Log, LogView, Recovery};
 use crate::recall::{self, Card, ClaimDetail, Flag, Query, Recall, RecallMode};
 use crate::snapshot::{self, SnapshotInfo};
-use crate::state::{ArtifactRow, LeaseRow, State};
+use crate::state::{ArtifactRow, ClaimRow, LeaseRow, State};
 use crate::vector::{Embedder, EmbeddingSpace};
 
 pub const STORE_FORMAT: u32 = 1;
@@ -231,28 +231,20 @@ pub struct ChangesFilter {
 }
 
 impl ChangesFilter {
-    fn matches(&self, store: &Store, event: &Event) -> bool {
-        if self.scopes.is_none() && self.claims.is_none() && self.kinds.is_none() {
-            return true;
-        }
-        let Some(id) = event.body.claim() else {
-            return false;
-        };
-        if self.claims.as_ref().is_some_and(|ids| !ids.contains(&id)) {
-            return false;
-        }
-        if self.scopes.is_none() && self.kinds.is_none() {
-            return true;
-        }
-        store.state.read().row(&id).is_some_and(|row| {
-            self.scopes
+    fn is_filtered(&self) -> bool {
+        self.scopes.is_some() || self.claims.is_some() || self.kinds.is_some()
+    }
+
+    fn matches_claim(&self, id: ClaimId, row: Option<&ClaimRow>) -> bool {
+        self.claims.as_ref().is_none_or(|ids| ids.contains(&id))
+            && self
+                .scopes
                 .as_ref()
-                .is_none_or(|scopes| scopes.contains(&row.scope))
-                && self
-                    .kinds
-                    .as_ref()
-                    .is_none_or(|kinds| kinds.contains(&row.kind))
-        })
+                .is_none_or(|scopes| row.is_some_and(|r| scopes.contains(&r.scope)))
+            && self
+                .kinds
+                .as_ref()
+                .is_none_or(|kinds| row.is_some_and(|r| kinds.contains(&r.kind)))
     }
 }
 
@@ -1651,6 +1643,14 @@ impl Store {
             }
             (applied.clone(), page)
         };
+        // Claim rows are appended in log order. Walk them alongside the
+        // checksummed frames so rejected assertions need no payload decode.
+        let mut next_claim = filter.is_filtered().then(|| {
+            self.state
+                .read()
+                .claims()
+                .partition_point(|row| row.offset < from)
+        });
         let mut scanned = 0;
         let mut scanned_bytes = 0_usize;
         view.scan(from, |offset, bytes| {
@@ -1660,8 +1660,7 @@ impl Store {
             if scanned > 0 && total_bytes > byte_limit {
                 return Ok(false);
             }
-            let event = codec::decode(offset, bytes)?;
-            if filter.matches(self, &event) {
+            if let Some(event) = self.read_change(offset, bytes, filter, &mut next_claim)? {
                 page.events.push((offset, event));
             }
             page.next_offset = offset + 1;
@@ -1673,6 +1672,41 @@ impl Store {
                 && scanned_bytes < byte_limit)
         })?;
         Ok(page)
+    }
+
+    fn read_change(
+        &self,
+        offset: u64,
+        bytes: &[u8],
+        filter: &ChangesFilter,
+        next_claim: &mut Option<usize>,
+    ) -> Result<Option<Event>> {
+        let Some(index) = next_claim else {
+            return codec::decode(offset, bytes).map(Some);
+        };
+        let assertion = {
+            let state = self.state.read();
+            state
+                .claims()
+                .get(*index)
+                .filter(|row| row.offset == offset)
+                .map(|row| {
+                    *index += 1;
+                    filter.matches_claim(row.id, Some(row))
+                })
+        };
+        if let Some(matches) = assertion {
+            return matches.then(|| codec::decode(offset, bytes)).transpose();
+        }
+
+        // Lifecycle events and links refer back to an earlier assertion.
+        let event = codec::decode(offset, bytes)?;
+        let Some(id) = event.body.claim() else {
+            return Ok(None);
+        };
+        Ok(filter
+            .matches_claim(id, self.state.read().row(&id))
+            .then_some(event))
     }
 
     /// Subscribe to the exclusive applied log head. Notifications can coalesce,

@@ -188,6 +188,56 @@ fn changes_since_filters_by_scope_and_claim() {
 }
 
 #[test]
+fn filtered_pages_keep_lifecycle_events_across_a_snapshot_and_codec_change() {
+    let tmp = tempfile::tempdir().unwrap();
+    let project = scope("project:api");
+    let store = Store::open(tmp.path(), options()).unwrap();
+    let (first, id) = remember(&store, ClaimKind::Fact, "first", project.clone());
+    store.checkpoint().unwrap();
+    drop(store);
+
+    let opts = Options {
+        event_codec: hivemind_engine::EventCodec::PostcardV1,
+        ..options()
+    };
+    let store = Store::open(tmp.path(), opts).unwrap();
+    store
+        .acquire_lease(&agent(), "build", Duration::from_secs(60), None)
+        .unwrap();
+    remember(&store, ClaimKind::Fact, "different claim", project.clone());
+    let update = store
+        .invalidate(&agent(), id, None, "no longer current", None)
+        .unwrap();
+    let (last, last_id) = remember(&store, ClaimKind::Fact, "last", project.clone());
+    remember(&store, ClaimKind::Fact, "outside project", Scope::Global);
+    drop(store);
+
+    let store = Store::open(tmp.path(), options()).unwrap();
+    let filter = ChangesFilter {
+        scopes: Some(vec![project]),
+        claims: Some(vec![id, last_id]),
+        kinds: Some(vec![ClaimKind::Fact]),
+    };
+    let expected = [first, update.offset, last];
+    let page = store.changes_since_page(0, 10, &filter).unwrap();
+    assert_eq!(
+        page.events.iter().map(|(o, _)| *o).collect::<Vec<_>>(),
+        expected
+    );
+    assert_eq!(page.next_offset, store.next_offset());
+    let mut cursor = 0;
+    for (offset, event) in page.events {
+        let single = store.change_page(cursor, 1, &filter).unwrap();
+        assert_eq!(single.events, [(offset, event)]);
+        assert_eq!(single.next_offset, offset + 1);
+        cursor = single.next_offset;
+    }
+    let tail = store.change_page(cursor, 1, &filter).unwrap();
+    assert!(tail.events.is_empty());
+    assert_eq!(tail.next_offset, store.next_offset());
+}
+
+#[test]
 fn change_page_resumes_across_concurrent_commits_and_reopen() {
     let tmp = tempfile::tempdir().unwrap();
     let store = Store::open(tmp.path(), Options::default()).unwrap();

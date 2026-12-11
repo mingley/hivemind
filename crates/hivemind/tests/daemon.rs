@@ -201,6 +201,58 @@ fn two_clients_round_trip_and_lock_stays_exclusive() {
 }
 
 #[test]
+fn polling_resumes_after_an_append_and_reconnect() {
+    let tmp = tempfile::tempdir().unwrap();
+    let _daemon = DaemonGuard::spawn(tmp.path(), 30);
+    let mut writer = Client::connect(tmp.path()).unwrap();
+    let mut reader = Client::connect(tmp.path()).unwrap();
+    let mut write = |statement: &str, kind: &str| {
+        writer
+            .call(
+                "remember",
+                json!({"statement": statement, "kind": kind, "scope": "project:demo"}),
+            )
+            .unwrap()
+    };
+    let poll = |reader: &mut Client, from: u64| {
+        reader
+            .call(
+                "changes_since",
+                json!({"from": from, "limit": 1, "filter": {"kinds": ["decision"]}}),
+            )
+            .unwrap()
+    };
+    assert_eq!(
+        poll(&mut reader, 0),
+        json!({"events": [], "next_offset": 0})
+    );
+    let first = write("First decision", "decision");
+    write("Unrelated observation", "fact");
+    let second = write("Second decision", "decision");
+    let page = poll(&mut reader, 0);
+    assert_eq!(page["events"].as_array().unwrap().len(), 1);
+    assert_eq!(page["events"][0]["event"]["id"], first["event"]);
+    assert_eq!(page["next_offset"], 1);
+    drop(reader);
+
+    let third = write("Decision while disconnected", "decision");
+    write("Unrelated tail", "fact");
+    let mut reader = Client::connect(tmp.path()).unwrap();
+    assert_eq!(reader.hello.next_offset, 5);
+    let mut cursor = page["next_offset"].as_u64().unwrap();
+    for receipt in [second, third] {
+        let page = poll(&mut reader, cursor);
+        assert_eq!(page["events"].as_array().unwrap().len(), 1);
+        assert_eq!(page["events"][0]["event"]["id"], receipt["event"]);
+        cursor = page["next_offset"].as_u64().unwrap();
+        assert_eq!(cursor, receipt["offset"].as_u64().unwrap() + 1);
+    }
+    let empty = json!({"events": [], "next_offset": 5});
+    assert_eq!(poll(&mut reader, cursor), empty);
+    assert_eq!(poll(&mut reader, 5), empty);
+}
+
+#[test]
 fn partial_and_pipelined_frames_preserve_connection_order() {
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixStream;

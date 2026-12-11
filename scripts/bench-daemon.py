@@ -73,9 +73,37 @@ def benchmark(call):
         print(json.dumps(record), flush=True)
 
 
+def benchmark_feed(call):
+    """Drain a fixed rss_harness fixture and compare complete pages across builds."""
+    end = call("hello", {})["next_offset"]
+    if not end:
+        raise ValueError("feed benchmark needs a nonempty store")
+    for method in ("changes_since", "watch_changes"):
+        for scope in ("project:repo-0", "project:absent"):
+            params = {"limit": 100, "filter": {"scopes": [scope], "kinds": ["fact"]}}
+            cursor = pages = matches = elapsed = 0
+            digest = hashlib.sha256()
+            while cursor < end:
+                params["from"] = cursor
+                start = perf_counter_ns()
+                page = call(method, params)
+                elapsed += perf_counter_ns() - start
+                if not cursor < page["next_offset"] <= end:
+                    raise ValueError("cursor stalled or fixture changed during measurement")
+                cursor = page["next_offset"]
+                pages += 1
+                matches += len(page["events"])
+                digest.update(json.dumps(page, sort_keys=True, separators=(",", ":")).encode())
+                digest.update(b"\n")
+            print(json.dumps({"case": method, "scope": scope, "scanned": cursor, "pages": pages,
+                              "matches": matches, "elapsed_ns": elapsed, "digest": digest.hexdigest()}),
+                  flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("store", type=Path, help="synthetic fixture served by hivemindd")
+    parser.add_argument("--feed", action="store_true", help="measure filtered change feed catch-up")
     args = parser.parse_args()
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
         sock.settimeout(10)
@@ -91,7 +119,10 @@ def main():
                     raise RuntimeError(reply)
                 return reply["result"]
 
-            benchmark(call)
+            if args.feed:
+                benchmark_feed(call)
+            else:
+                benchmark(call)
 
 
 if __name__ == "__main__":
