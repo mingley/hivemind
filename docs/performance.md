@@ -1,5 +1,47 @@
 # Performance
 
+## Browsing by time and relevance
+
+We compared `c731c06` and `9c69d9c` on one read-only log of
+100,000 synthetic claims across 20 projects. The table shows median request
+latency through a running `hivemindd` with the default limit, token budget
+and expansion settings. The text query was `build fails`.
+
+| Request | Mean matches | Before | After | Speedup |
+|---|---:|---:|---:|---:|
+| `--timeline` across projects | 100,000 | 26.59 ms | 2.78 ms | 9.6× |
+| `--timeline` within one project | 5,000 | 2.34 ms | 0.78 ms | 3.0× |
+| Project timeline with `--ctx os=linux` | 1,673 | 2.19 ms | 0.83 ms | 2.7× |
+| Text search with `--timeline` | 24,928 | 15.18 ms | 1.88 ms | 8.1× |
+| Relevance across projects | 100,000 | 25.17 ms | 6.82 ms | 3.7× |
+| Text search by relevance | 24,928 | 12.70 ms | 8.50 ms | 1.5× |
+
+The engine still checks filters and counts all matches. For `--timeline`
+and `--latest` it selects the requested rows by recording time before
+computing scores. If a clock moved backwards it compares timestamps
+explicitly. Engine queries with a score floor or temporal neighbors keep the
+full scoring pass. Relevance queries keep just a document number and score
+per match. A per-query cache reuses applicability results for up to four
+shared condition sets. Gains depend on the number of matches and how often
+their conditions repeat.
+
+Each latency is the median of six run medians per release build, with 20 requests
+per run. We ran three rounds per process and reversed build order for the second
+pair on Linux x86-64 (Xeon Platinum 8573C, four vCPUs, Rust 1.100.1).
+The client timed requests over one Unix socket per run, including JSON
+decoding and excluding startup and hashing.
+
+To reproduce, follow the [fixture steps below](#catching-up-on-filtered-changes)
+and run `python3 scripts/bench-daemon.py --browse STORE` against each daemon
+using the current script for both builds.
+The timeline digests matched across both builds after dropping time-dependent
+scores. Relevance ties shifted as scores aged, including between runs of the
+same binary. To compare exact scores and order, stop the daemon and run
+`cargo run --release --locked -p hivemind-engine --example bench -- --lookup-store STORE`
+with the current `examples/bench/lookups.rs` in each build. It freezes the
+clock at the last event. All 44 browse responses produced the same combined
+digest across builds, including scores, flags and expansions.
+
 ## Catching up on filtered changes
 
 We read the same 100,000-claim synthetic log through `hivemindd` at

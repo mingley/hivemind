@@ -48,6 +48,23 @@ def benchmark(call):
         ("show_prefix", "show", [{"id": claim[:len("clm_") + 24]} for claim, _, _ in probes]),
         ("show_full", "show", [{"id": claim} for claim, _, _ in probes]),
     ]
+    measure(call, lookups)
+
+
+def benchmark_browse(call):
+    """Compare time ordering and relevance over the same rss_harness claims."""
+    projects = [{"scopes": [f"project:repo-{i}"]} for i in range(20)]
+    measure(call, [
+        ("timeline_global", "recall", [{"timeline": True}] * 20),
+        ("timeline_project", "recall", [dict(p, timeline=True) for p in projects]),
+        ("timeline_context", "recall", [dict(p, timeline=True, ctx=[["os", "linux"]]) for p in projects]),
+        ("timeline_text", "recall", [{"timeline": True, "query": "build fails"}] * 20),
+        ("ranked_global", "recall", [{}] * 20),
+        ("ranked_text", "recall", [{"query": "build fails"}] * 20),
+    ])
+
+
+def measure(call, lookups):
     for label, method, requests in lookups:
         times = []
         matches = []
@@ -103,7 +120,9 @@ def benchmark_feed(call):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("store", type=Path, help="synthetic fixture served by hivemindd")
-    parser.add_argument("--feed", action="store_true", help="measure filtered change feed catch-up")
+    cases = parser.add_mutually_exclusive_group()
+    cases.add_argument("--feed", action="store_true", help="measure filtered change feed catch-up")
+    cases.add_argument("--browse", action="store_true", help="measure timeline and ranked recall")
     args = parser.parse_args()
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
         sock.settimeout(10)
@@ -121,6 +140,8 @@ def main():
 
             if args.feed:
                 benchmark_feed(call)
+            elif args.browse:
+                benchmark_browse(call)
             else:
                 benchmark(call)
 

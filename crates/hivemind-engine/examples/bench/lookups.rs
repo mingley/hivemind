@@ -100,6 +100,36 @@ pub(super) fn run(store: &Store, check: bool) {
         .collect();
     measure("scope only, compact", &browse, |q| store.recall(q));
 
+    // Mirror bench-daemon.py --browse with a fixed clock. Ranking ties can
+    // shift between live daemon calls as the recency multiplier decays.
+    let global = Query {
+        entity_boost: true,
+        expand_top: DEFAULT_EXPAND_TOP,
+        now,
+        ..Query::default()
+    };
+    let mut reads = Vec::new();
+    for timeline in [false, true] {
+        for text in ["", "build fails"] {
+            reads.push(Query {
+                timeline,
+                text: text.into(),
+                ..global.clone()
+            });
+        }
+    }
+    for project in &browse {
+        for context in [Default::default(), [("os".into(), "linux".into())].into()] {
+            reads.push(Query {
+                scopes: project.scopes.clone(),
+                context,
+                timeline: true,
+                ..global.clone()
+            });
+        }
+    }
+    measure("ranked and timeline browse", &reads, |q| store.recall(q));
+
     let ids: Vec<_> = probes.iter().map(|p| (p.id.to_string(), p.id)).collect();
     let prefix_p95 = measure("resolve 24-hex prefix", &ids, |(full, expected)| {
         let id = store
