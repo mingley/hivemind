@@ -1,5 +1,51 @@
 # Performance
 
+## Catching up on filtered changes
+
+We read the same 100,000-claim synthetic log through `hivemindd` at
+`4591874` and `3c018da`. The client requested up to 100 events per page
+from offset zero over a persistent Unix socket. A worker interested
+in facts for one of 20 projects received 1,262 events. A second filter
+selected a project with no events.
+
+| Request | Matches | Pages | Before | After | Speedup |
+|---|---:|---:|---:|---:|---:|
+| `changes_since` | 1,262 | 13 | 399.7 ms | 57.7 ms | 6.9× |
+| `watch_changes` | 1,262 | 98 | 336.6 ms | 76.9 ms | 4.4× |
+| `changes_since` | 0 | 1 | 285.6 ms | 25.6 ms | 11.1× |
+| `watch_changes` | 0 | 98 | 323.9 ms | 47.5 ms | 6.8× |
+
+Each time is the median of six complete reads per build on Linux x86-64
+(Xeon Platinum 8573C, four vCPUs, Rust 1.100.1). We ran three reads per
+process, switching the build order for the second pair. Timings sum the
+requests, including transport and client JSON decoding. We excluded startup
+and digest calculation. The SHA-256 digest of all pages, including events and
+cursors, matched across builds for every case.
+
+The engine walks the existing claim rows in log order. It checks each frame's
+checksum and counts its bytes and events against the watch scan budget.
+For an assertion it can check the ID, scope and kind before decoding the
+payload. Other events still need decoding to identify their primary claim.
+The gain depends on how many assertions the filter can rule out. A watch
+can return an empty page after scanning 1,024 events or 1 MiB. The
+[catch-up command](operations.md#catch-up-and-resume) follows those cursors.
+
+To reproduce, build both revisions with the same toolchain and flags. Seed
+the store once, then run each daemon in turn with the same store path.
+
+```sh
+cargo build --release --locked -p hivemind -p hivemind-engine --bins --example rss_harness
+store=$(mktemp -d)
+target/release/examples/rss_harness --seed-log --dir "$store" 100000
+echo "$store"
+target/release/hivemindd --dir "$store"
+```
+
+In another shell, run `python3 scripts/bench-daemon.py --feed STORE` using the
+printed path and the current script for both daemons. Keep the fixture
+read-only during the comparison. Compare the `digest` and `elapsed_ns`
+fields for each method and scope.
+
 ## Live update delivery
 
 The release benchmark starts a daemon or an authenticated shared server, arms

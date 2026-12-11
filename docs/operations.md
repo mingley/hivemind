@@ -253,17 +253,56 @@ curl -X POST -H "Authorization: Bearer $HIVEMIND_TOKEN" \
 ### Watching durable changes
 
 Use `hivemind watch` locally or pass `--remote URL --tenant NAME` to watch a
-shared server. `--scope project:demo --kind preference` selects matching
-claim changes. Omit the filters to receive all tenant events, including leases
-and handoffs. A claim filter matches the event's primary claim. A promotion
-is an assertion in the destination scope. Use an unfiltered tenant watch when
-tracking moves between scopes. The tenant grant controls access. Scope and
-kind select which authorized events the caller wants.
+shared server. Combine `--scope project:demo`, `--kind preference`, and
+`--claim ID` to narrow the feed. Omit the filters to receive all tenant
+events, including leases. The tenant grant controls access.
+
+| Task | Command | First offset |
+|---|---|---|
+| Follow new commits continuously | `hivemind watch` | Current log end |
+| Poll one page immediately | `hivemind watch --once --wait-ms 0 --from 0` | 0 |
+| Read the backlog and exit | `hivemind watch --catch-up` | 0 |
+
+Use a full claim ID for a saved watch. A unique prefix can become ambiguous
+as the store grows. The primary claim is the asserted or updated claim, or
+the source of a link. A replacement has its own ID. To follow replacements,
+watch the scope and kind, then refresh your recall query. A promotion creates
+an assertion in the destination scope. Watch the whole tenant to track
+moves across scopes.
+
+#### Catch up and resume
+
+This example uses a temporary store, a current build from `main`, and `jq`.
+The second read prints only the change made after the first read.
+
+```sh
+demo=$(mktemp -d)
+hivemind --dir "$demo/store" remember "Use UTC for scheduled jobs" --kind preference --scope project:demo
+hivemind --dir "$demo/store" watch --catch-up --scope project:demo --json > "$demo/pages.jsonl"
+jq -c '.events[]' "$demo/pages.jsonl"
+
+# Save the last cursor after processing every page successfully.
+store_id=$(tail -n 1 "$demo/pages.jsonl" | jq -r .store_id)
+cursor=$(tail -n 1 "$demo/pages.jsonl" | jq -r .next_offset)
+hivemind --dir "$demo/store" remember "Log retry counts" --kind preference --scope project:demo
+hivemind --dir "$demo/store" watch --catch-up --scope project:demo \
+  --store-id "$store_id" --from "$cursor" --json
+```
+
+`--limit` controls events **per page**. Catch-up requests pages without
+waiting and continues across empty pages. Each run stops at the exclusive
+offset returned by the initial `hello`. If another writer appends during
+the run, the last page can report a larger `head_offset`. Resume from
+`next_offset` to pick up those later writes. Use the same store, tenant
+and filters when resuming. For a live stream after catch-up, omit
+`--catch-up` and keep `--from` and `--store-id`.
+
+#### Using the feed APIs
 
 For a program, use MCP or JSON RPC `watch_changes`, gRPC `WatchChanges`, or
 `GET /v1/tenants/{tenant}/watch?from=0&wait_ms=20000&scope=project:demo`.
-The HTTP GET accepts one scope and kind. The RPCs can select multiple scopes,
-kinds and claims. `from` is inclusive. A zero wait polls immediately and the
+The HTTP GET accepts one each of `scope`, `kind`, and `claim`. The RPCs can
+select multiple scopes, kinds and claims. `from` is inclusive. A zero wait polls immediately and the
 maximum wait is 20 seconds. The page size defaults to 100 and goes up to 256.
 The typed gRPC request starts at offset zero when its scalar `from` is omitted.
 

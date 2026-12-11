@@ -10,6 +10,10 @@ and tokens**, with enough provenance that agents can verify what they
 retrieve. It runs locally on a laptop or as an authenticated shared server.
 Workers can [follow preferences, decisions and handoffs as they change](#follow-a-teammates-updates-on-main).
 
+[Build from source](#try-it) · [Install v0.2.0](docs/quickstart.md) ·
+[Catch up after working offline](docs/operations.md#catch-up-and-resume) ·
+[Connect an agent](docs/setup-mcp.md)
+
 > **Foundation milestones (2026-11-16):** M0–M6 are built and tested (engine, daemon/MCP,
 > `hivebench`, citations/leases/import-export, hybrid retrieval, shared HTTP +
 > MCP Streamable HTTP + OAuth 2.1 + gRPC, tenant partitions, sync queue/cursor,
@@ -69,26 +73,31 @@ the date checked (2026-11-10).
 
 ## Try it
 
-```bash
-cargo build --release
-alias hm=./target/release/hivemind   # the store defaults to ~/.hivemind/store; override with --dir
-# ./target/release/hivemindd owns the store; `hm mcp` finds or starts it for agents
+For the current `main` features, use Rust 1.100 or newer and install the
+Protocol Buffers compiler (`protoc`). Run these commands from the repository
+root. Keep both binaries together so the CLI can start the daemon. The example
+uses a temporary store and `jq` to read the claim ID from the receipt.
 
-hm remember "Linking fails with _SSL_CTX_new not found on macOS arm64; set OPENSSL_DIR to brew openssl@3" \
+```bash
+cargo build --release --locked -p hivemind
+export PATH="$PWD/target/release:$PATH"
+demo=$(mktemp -d)
+
+claim=$(hivemind --dir "$demo" --json remember "Linking fails with _SSL_CTX_new not found on macOS arm64; set OPENSSL_DIR to brew openssl@3" \
   --kind solution --scope project:acme/api \
   --about pkg:cargo/openssl-sys --when os=macos --when 'dep:cargo/openssl-sys=>=0.9.100, <0.10' \
   --field fix='export OPENSSL_DIR=$(brew --prefix openssl@3)' \
-  --quote 'ld: symbol(s) not found for architecture arm64'
+  --quote 'ld: symbol(s) not found for architecture arm64' | jq -r .claim)
 
-hm recall _SSL_CTX_new not found --here --ctx dep:cargo/openssl-sys=0.9.103
-hm show <id-prefix>          # full claim: provenance, belief, links
-hm recall _SSL_CTX_new --ctx os=linux   # → no matching memories (the fix doesn't apply)
+hivemind --dir "$demo" recall _SSL_CTX_new --ctx os=macos --ctx dep:cargo/openssl-sys=0.9.103
+hivemind --dir "$demo" show "$claim"
+hivemind --dir "$demo" recall _SSL_CTX_new --ctx os=linux
 ```
 
-Other commands: `brief` (Turn-0 hook briefing), `retract`, `invalidate`,
-`link`, `feedback`, `put`, `cat`, `log` (the change feed), `stats`, `verify`,
-`mcp`, and `daemon`. Run `hm --help` for the rest. Agent wiring:
-[docs/setup-mcp.md](docs/setup-mcp.md).
+The macOS query finds the fix. The Linux query excludes it because the
+conditions differ. For your own projects, omit `--dir` to use the default
+`~/.hivemind/store`, or set `HIVEMIND_DIR` in each terminal. Run
+`hivemind --help` for all commands or [connect an agent](docs/setup-mcp.md).
 
 ### Share a decision by subject on `main`
 
@@ -98,9 +107,9 @@ created an active claim for the same subject in this scope, the command
 reports a conflict with the existing claim ID.
 
 ```sh
-hm remember "Billing rolls out to staging first" --kind decision \
+hivemind remember "Billing rolls out to staging first" --kind decision \
   --scope project:billing --if-absent-about deploy:billing
-hm recall --scope project:billing --about deploy:billing
+hivemind recall --scope project:billing --about deploy:billing
 ```
 
 To update the decision, set `CLAIM_ID` to the ID you read and tag the replacement
@@ -108,16 +117,16 @@ with the same subject. A competing update to that revision makes this write
 fail, so the agent can read the winner before deciding what to change.
 
 ```sh
-hm remember "Billing now rolls out through a canary" --kind decision \
+hivemind remember "Billing now rolls out through a canary" --kind decision \
   --scope project:billing --about deploy:billing --supersedes "$CLAIM_ID"
-hm recall --scope project:billing --about deploy:billing --timeline --since 7d
+hivemind recall --scope project:billing --about deploy:billing --timeline --since 7d
 ```
 
 `--timeline` includes historical revisions and orders their assertions oldest
 first, with current lifecycle labels. `--since` includes its lower bound and
 `--before` excludes its upper bound. Both accept a UTC date, UTC timestamp or
 lookback duration. For file evidence on a conditional create, store it with
-`hm put` and pass its hash through `--evidence-artifact`. The MCP tools expose
+`hivemind put` and pass its hash through `--evidence-artifact`. The MCP tools expose
 the same options as `if_absent_about`, `evidence_artifacts`, `timeline`,
 `since`, and `before`. Restart the daemon with the matching build when upgrading.
 
@@ -130,13 +139,30 @@ The CLI starts the local daemon if needed and prints each change as a JSON line.
 hivemind watch --scope project:demo --kind preference
 ```
 
-From a second terminal, record a preference. The first worker receives it as
-soon as the daemon commits the write. A worker that was offline can read from
-its saved offset. A fresh watch starts at the current end of the log.
+From a second terminal using the same build and store, record a preference.
+The first worker receives it as soon as the daemon commits the write. Save
+the receipt's claim ID to inspect its history later.
 
 ```sh
-hivemind remember "Use UTC for scheduled jobs" --kind preference --scope project:demo
+CLAIM_ID=$(hivemind --json remember "Use UTC for scheduled jobs" \
+  --kind preference --scope project:demo | jq -r .claim)
 ```
+
+For a script or a worker returning after a break, use `--catch-up`. It reads
+from offset zero or a saved `--from`, handles empty filtered pages, and exits
+at the log end observed when it connected. Use `--claim` with a receipt's
+claim ID to see just that claim's events, including feedback and invalidation.
+
+```sh
+hivemind watch --catch-up --scope project:demo --kind preference
+hivemind watch --catch-up --claim "$CLAIM_ID" --json
+```
+
+With `--json`, each line is a page. After processing it, save `store_id`
+and `next_offset` to [resume with the same filters](docs/operations.md#catch-up-and-resume).
+In a [100,000-claim benchmark](docs/performance.md#catching-up-on-filtered-changes),
+reading one project's 1,262 facts through `watch_changes` took 77 ms,
+down from 337 ms on the same log.
 
 To run a shared server with persistent credentials, use
 `hivemind serve --managed-credentials --root ./hive-server`. Workers can use
