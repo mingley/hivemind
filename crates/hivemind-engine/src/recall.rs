@@ -13,6 +13,7 @@ use hivemind_core::{
     Presentation, Provenance, Scope, Status, Timestamp, TrustTier, Verification, present_statement,
 };
 use serde::Serialize;
+use smallvec::SmallVec;
 
 use crate::state::{Belief, ClaimRow, FeedbackTally, Forgetting, Invalidation, Retraction, State};
 use crate::vector;
@@ -103,6 +104,8 @@ pub struct Query {
     pub recorded: RecordedWindow,
     /// Include history and order matches by recording time, breaking ties in log order.
     pub timeline: bool,
+    /// Newest first, breaking ties in reverse log order. Does not imply history.
+    pub latest: bool,
     /// Include claims whose conditions don't match the context.
     pub include_inapplicable: bool,
     pub limit: Option<usize>,
@@ -383,6 +386,31 @@ pub(crate) fn recall(state: &State, query: &Query, mode: RecallMode, store_id: &
     rank_candidates(state, query, mode, candidates.into_iter(), store_id)
 }
 
+// State interns common condition sets. Within one read, identical maps can
+// share an explanation. Bound the cache even if every row has different keys.
+struct ApplicabilityCache<'a> {
+    reader: &'a Context,
+    entries: SmallVec<[(&'a Context, Applicability); 4]>,
+}
+
+impl<'a> ApplicabilityCache<'a> {
+    fn evaluate(&mut self, when: &'a Context) -> &Applicability {
+        if let Some(i) = self
+            .entries
+            .iter()
+            .position(|(key, _)| std::ptr::eq(*key, when))
+        {
+            return &self.entries[i].1;
+        }
+        if self.entries.len() == self.entries.inline_size() {
+            self.entries.clear();
+        }
+        self.entries
+            .push((when, applicability::evaluate(when, self.reader)));
+        &self.entries.last().unwrap().1
+    }
+}
+
 fn rank_candidates(
     state: &State,
     query: &Query,
@@ -391,52 +419,74 @@ fn rank_candidates(
     store_id: &str,
 ) -> Recall {
     let now = query.now.unwrap_or_else(Timestamp::now);
-    // Pass 1: filters and cheap per-row multipliers.
-    let mut ranked: Vec<(u32, f32, Applicability)> = Vec::new();
+    let limit = query.limit.unwrap_or(DEFAULT_LIMIT);
+    let neighbors = query.temporal_neighbors.filter(|k| *k > 0);
+    let chronological = query.timeline || query.latest;
+    // A score floor or a neighbor seed needs the full scores before time selection.
+    let select_by_time = chronological && query.min_score.is_none() && neighbors.is_none();
     let boost_text = query.entity_boost.then(|| query.text.to_ascii_lowercase());
-    for (doc, base) in candidates {
-        let Some(row) = state.claims.get(doc as usize) else {
-            continue;
-        };
-        if !query.matches_row(row) {
-            continue;
-        }
-        let applicability = applicability::evaluate(&row.applies_when, &query.context);
-        if applicability.is_mismatch() && !query.include_inapplicable {
-            continue;
-        }
-        if mode != RecallMode::Search && state.read_taints_session(row) {
-            continue;
-        }
-        let mut score = base * row_multiplier(row, &applicability, now);
+    let score = |row: &ClaimRow, base: f32, applicability: &Applicability| {
+        let mut score = base * row_multiplier(row, applicability, now);
         if let Some(text) = &boost_text {
             score *= entity_boost_multiplier(row, text);
         }
-        // C3: novelty / prediction-error salience weights ranking, never gates writes.
-        score *= salience_multiplier(row);
-        ranked.push((doc, score, applicability));
-        // A ninth eligible match disqualifies the entire fallback. Its callers
-        // only need this threshold, irrespective of their card or token limit.
-        if mode == RecallMode::SmallProjectBrief && ranked.len() > SMALL_PROJECT_LIMIT {
-            break;
-        }
-    }
+        score * salience_multiplier(row)
+    };
+
+    // Keep only the document and a score per match. For time selection the
+    // retrieval score stays raw until we know which cards will be returned.
+    let mut conditions = ApplicabilityCache {
+        reader: &query.context,
+        entries: SmallVec::new(),
+    };
+    // A ninth eligible match disqualifies the entire small-project fallback.
+    let cap = if mode == RecallMode::SmallProjectBrief {
+        SMALL_PROJECT_LIMIT + 1
+    } else {
+        usize::MAX
+    };
+    let mut ranked: Vec<_> = candidates
+        .filter_map(|(doc, base)| {
+            let row = state.claims.get(doc as usize)?;
+            if !query.matches_row(row)
+                || (mode != RecallMode::Search && state.read_taints_session(row))
+            {
+                return None;
+            }
+            // No context means every conditional claim is unknown, never a mismatch.
+            if select_by_time && (query.context.is_empty() || query.include_inapplicable) {
+                return Some((doc, base));
+            }
+            let applicability = conditions.evaluate(&row.applies_when);
+            if applicability.is_mismatch() && !query.include_inapplicable {
+                return None;
+            }
+            let prior = if select_by_time {
+                base
+            } else {
+                score(row, base, applicability)
+            };
+            Some((doc, prior))
+        })
+        .take(cap)
+        .collect();
     let matched = ranked.len();
-    let limit = query.limit.unwrap_or(DEFAULT_LIMIT);
-    let neighbors = query.temporal_neighbors.filter(|k| *k > 0);
-    // For chronological output, select by time before applying the result
-    // limit. A score floor or a neighbor seed needs the scored candidates.
-    let keep = if !query.timeline {
-        limit.saturating_mul(RERANK_FACTOR)
-    } else if query.min_score.is_some() || neighbors.is_some() {
+    let keep = if select_by_time {
+        limit
+    } else if chronological {
         matched
     } else {
-        limit
+        limit.saturating_mul(RERANK_FACTOR)
     };
     if ranked.len() > keep {
-        if query.timeline {
-            ranked.select_nth_unstable_by_key(keep, |&(doc, _, _)| {
-                (state.claims[doc as usize].recorded_at, doc)
+        if select_by_time {
+            // Doc order agrees with time (including ties) unless a clock
+            // moved backwards. Candidates themselves need not be sorted.
+            let ordered = state.chronological_claims().is_some();
+            let key = |doc: u32| (!ordered).then(|| state.claims[doc as usize].recorded_at);
+            ranked.select_nth_unstable_by(keep, |&(a, _), &(b, _)| {
+                let order = key(a).cmp(&key(b)).then(a.cmp(&b));
+                if query.latest { order.reverse() } else { order }
             });
         } else {
             ranked.select_nth_unstable_by(keep, |a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
@@ -447,12 +497,18 @@ fn rank_candidates(
     // Pass 2: beliefs and cards for the survivors only.
     let mut cards: Vec<Card> = ranked
         .into_iter()
-        .map(|(doc, base, applicability)| {
+        .map(|(doc, base)| {
             let row = &state.claims[doc as usize];
-            card_with_prior(state, row, base, applicability, now)
+            let applicability = conditions.evaluate(&row.applies_when).clone();
+            let prior = if select_by_time {
+                score(row, base, &applicability)
+            } else {
+                base
+            };
+            card_with_prior(state, row, prior, applicability, now)
         })
         .collect();
-    if !query.timeline || neighbors.is_some() {
+    if !chronological || neighbors.is_some() {
         cards.sort_by(by_relevance);
     }
     if let Some(k) = neighbors {
@@ -461,8 +517,11 @@ fn rank_candidates(
     if let Some(min) = query.min_score {
         cards.retain(|c| c.score >= min);
     }
-    if query.timeline {
+    if chronological {
         cards.sort_by_cached_key(|c| (c.recorded_at, state.row(&c.id).map(|r| r.doc)));
+        if query.latest {
+            cards.reverse();
+        }
     }
 
     let budget = query.budget_tokens.unwrap_or(DEFAULT_BUDGET_TOKENS);
@@ -483,7 +542,9 @@ fn rank_candidates(
         estimated_tokens: tokens,
         store_id: store_id.to_owned(),
         as_of_offset: state.next_offset,
-        ranking: if query.timeline {
+        ranking: if query.latest {
+            "recorded-at-desc"
+        } else if query.timeline {
             "recorded-at-asc"
         } else {
             RANKING_POLICY

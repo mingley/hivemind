@@ -101,6 +101,26 @@ Order is fixed (prompt-cache friendly):
 Untrusted recall/show text is wrapped in quarantine markers. `invalidate`,
 `link`, `put`, and `cat` remain CLI/daemon methods; they are not MCP tools.
 
+### Recalling recent work
+
+On `main`, call the MCP `recall` tool with these arguments to pick up the
+three newest active billing decisions from the last week.
+
+```json
+{"scopes":["project:billing"],"kinds":["decision"],"latest":true,"since":"7d","limit":3}
+```
+
+Add `"history":true` for earlier revisions. To read matching revisions oldest
+first, use `"timeline":true` in place of `"latest":true`. Both orders support
+`query`, `about`, `ctx`, `since` and `before`. A newest-first response reports
+`"ranking":"recorded-at-desc"`. Save the response's `store_id` and
+`as_of_offset` to [watch for the next change](operations.md#watching-durable-changes).
+
+Restart the daemon and MCP server with the matching build when upgrading.
+Clients calling the socket or HTTP RPC directly can use the `recall_latest`
+method for newest-first order. An older daemon will reject that method
+instead of silently ignoring a new field.
+
 ## Claude Code
 
 Project-shared config (commit if the whole team should use the same store

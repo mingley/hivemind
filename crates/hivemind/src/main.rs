@@ -358,6 +358,9 @@ struct RecallArgs {
     /// Show matching assertions oldest first, including historical claims.
     #[arg(long)]
     timeline: bool,
+    /// Show the newest matches first. Add --history to include earlier revisions.
+    #[arg(long)]
+    latest: bool,
     /// Recorded at or after this UTC date, timestamp, or lookback such as 7d.
     #[arg(long, value_name = "TIME")]
     since: Option<String>,
@@ -796,6 +799,7 @@ fn run(cli: Cli) -> Result<()> {
                 context: context(&args.context),
                 include_history: args.history,
                 timeline: args.timeline,
+                latest: args.latest,
                 recorded: RecordedWindow::parse(
                     args.since.as_deref(),
                     args.before.as_deref(),
@@ -1111,6 +1115,7 @@ fn run_via_daemon(
                 "ctx": ctx,
                 "history": args.history,
                 "timeline": args.timeline,
+                "latest": args.latest,
                 "since": args.since,
                 "before": args.before,
                 "all_contexts": args.all_contexts,

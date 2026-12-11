@@ -17,7 +17,7 @@ use hivemind_engine::{BriefRequest, DEFAULT_EXPAND_TOP, Query, RecordedWindow, S
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::protocol::{Hello, PROTOCOL, RECALL_BY_TIME, REMEMBER_IF_ABSENT_ABOUT};
+use crate::protocol::{Hello, PROTOCOL, RECALL_BY_TIME, RECALL_LATEST, REMEMBER_IF_ABSENT_ABOUT};
 
 mod feed;
 pub use feed::{DEFAULT_WATCH_LIMIT, MAX_WATCH_LIMIT, MAX_WATCH_WAIT_MS};
@@ -119,8 +119,10 @@ impl Service {
         let Some(min) = params.get("min_offset").and_then(Value::as_u64) else {
             return Ok(());
         };
-        if !matches!(method, "recall" | RECALL_BY_TIME | "show" | "brief")
-            || self.store.next_offset() > min
+        if !matches!(
+            method,
+            "recall" | RECALL_BY_TIME | RECALL_LATEST | "show" | "brief"
+        ) || self.store.next_offset() > min
         {
             return Ok(());
         }
@@ -175,7 +177,7 @@ impl Service {
         match method {
             "hello" | "ping" => Ok(serde_json::to_value(self.hello())?),
             "remember" | REMEMBER_IF_ABSENT_ABOUT => self.remember(method, params),
-            "recall" | RECALL_BY_TIME => self.recall(params),
+            "recall" | RECALL_BY_TIME | RECALL_LATEST => self.recall(method, params),
             "brief" => self.brief(params),
             "show" => self.show(params),
             "retract" => self.retract(params),
@@ -319,7 +321,7 @@ impl Service {
         Ok(serde_json::to_value(receipt)?)
     }
 
-    fn recall(&self, params: Value) -> Result<Value> {
+    fn recall(&self, method: &str, params: Value) -> Result<Value> {
         let p: RecallParams = serde_json::from_value(params)?;
         let actor = self.actor_from(&p.actor);
         self.wait_if_needed(p.min_offset)?;
@@ -331,6 +333,7 @@ impl Service {
             context: ctx_map(p.ctx.unwrap_or_default()),
             include_history: p.history.unwrap_or(false),
             timeline: p.timeline,
+            latest: p.latest || method == RECALL_LATEST,
             recorded: RecordedWindow::parse(
                 p.since.as_deref(),
                 p.before.as_deref(),
@@ -588,6 +591,8 @@ struct RecallParams {
     history: Option<bool>,
     #[serde(default)]
     timeline: bool,
+    #[serde(default)]
+    latest: bool,
     since: Option<String>,
     before: Option<String>,
     all_contexts: Option<bool>,

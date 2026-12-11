@@ -1659,7 +1659,12 @@ async fn http_watch_resumes_filtered_pages_and_wakes_during_another_request() {
         .bearer_auth(&access)
         .json(&json!({"method":"recall_by_time","params":{"query":"barrier","min_offset":5}}))
         .send();
-    let (response, write) = tokio::join!(read, async {
+    let newest = client
+        .post(format!("{tenants}/alpha/rpc"))
+        .bearer_auth(&access)
+        .json(&json!({"method":"recall_latest","params":{"limit":1,"min_offset":5}}))
+        .send();
+    let (response, newest, write) = tokio::join!(read, newest, async {
         tokio::time::sleep(Duration::from_millis(30)).await;
         remember("alpha", "project:x", "fact", "barrier satisfied").await
     });
@@ -1678,6 +1683,16 @@ async fn http_watch_resumes_filtered_pages_and_wakes_during_another_request() {
         .await
         .unwrap();
     assert_eq!(recall["cards"][0]["id"], write["claim"]);
+    let newest: serde_json::Value = newest
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(newest["ranking"], "recorded-at-desc");
+    assert_eq!(newest["matched"], 6);
+    assert_eq!(newest["cards"][0]["id"], write["claim"]);
     serve.abort();
 }
 

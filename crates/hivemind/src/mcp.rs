@@ -219,6 +219,9 @@ pub struct RecallArgs {
     /// Show matching assertions oldest first, including historical claims.
     #[serde(default)]
     pub timeline: bool,
+    /// Show newest matches first. Set history to include earlier revisions.
+    #[serde(default)]
+    pub latest: bool,
     /// Inclusive recording time. Accepts a UTC date, timestamp, or lookback such as 7d.
     pub since: Option<String>,
     /// Exclusive recording time with the same format as since.
@@ -575,6 +578,7 @@ impl HiveMcp {
             "ctx": parse_pairs(&args.ctx)?,
             "history": args.history,
             "timeline": args.timeline,
+            "latest": args.latest,
             "since": args.since,
             "before": args.before,
             "all_contexts": args.all_contexts,

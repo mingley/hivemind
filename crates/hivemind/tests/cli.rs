@@ -91,6 +91,13 @@ fn remember_recall_show_and_supersede() {
         json(hivemind(dir).args(["recall", "_SSL_CTX_new", "--timeline", "--since", "1h"]));
     assert_eq!(timeline["cards"][0]["id"], id.as_str());
     assert_eq!(timeline["cards"][1]["id"], second["claim"]);
+    let latest = json(hivemind(dir).args(["recall", "--latest", "--since", "1h"]));
+    assert_eq!(latest["ranking"], "recorded-at-desc");
+    assert_eq!(latest["matched"], 1);
+    assert_eq!(latest["cards"][0]["id"], second["claim"]);
+    let recent = json(hivemind(dir).args(["recall", "--latest", "--history", "--limit", "1"]));
+    assert_eq!(recent["omitted"], 1);
+    assert_eq!(recent["cards"][0]["id"], second["claim"]);
     let early = json(hivemind(dir).args(["recall", "--timeline", "--before", "1970-01-02"]));
     assert_eq!(early["matched"], 0);
 

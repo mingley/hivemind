@@ -427,6 +427,7 @@ fn mcp_stdio_reconnects_after_daemon_restart_and_isolates_actors() {
                 "name": "recall",
                 "arguments": {
                     "query": "reconnects seamlessly",
+                    "latest": true,
                     "min_offset": offset
                 }
             }
@@ -436,6 +437,7 @@ fn mcp_stdio_reconnects_after_daemon_restart_and_isolates_actors() {
     assert_ne!(rec_resp["result"]["isError"], true, "{rec_resp}");
     let rec_text = rec_resp["result"]["content"][0]["text"].as_str().unwrap();
     let rec_val: serde_json::Value = serde_json::from_str(rec_text).unwrap();
+    assert_eq!(rec_val["ranking"], "recorded-at-desc");
     assert!(
         rec_val["cards"]
             .as_array()
@@ -661,6 +663,18 @@ fn cli_via_daemon_forwards_quotes_cites_and_here_context() {
     let timeline: serde_json::Value = serde_json::from_slice(&timeline.stdout).unwrap();
     assert_eq!(timeline["ranking"], "recorded-at-asc");
     assert_eq!(timeline["cards"][0]["id"], id);
+
+    let latest = Command::new(cli_bin)
+        .arg("--dir")
+        .arg(dir)
+        .args(["--json", "recall", "--latest", "--since", "1h", "--here"])
+        .output()
+        .unwrap();
+    assert!(latest.status.success(), "{latest:?}");
+    let latest: serde_json::Value = serde_json::from_slice(&latest.stdout).unwrap();
+    assert_eq!(latest["ranking"], "recorded-at-desc");
+    assert_eq!(latest["cards"][0]["id"], id);
+    assert_eq!(latest["cards"][0]["applicability"]["state"], "match");
 
     let backup_dir = tempfile::tempdir().unwrap();
     let backup_target = backup_dir.path().join("snap");

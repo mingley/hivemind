@@ -149,8 +149,8 @@ commit `c9`". Rather than forcing these into calendar time, a claim carries
 toolchain). Applicability is then evaluated per read:
 
 - **Match:** ranked normally.
-- **Mismatch:** hidden by default, or shown as "historical, not applicable"
-  when the query asks for history.
+- **Mismatch:** hidden unless the reader requests `--all-contexts`. Including
+  history leaves this filter in place.
 - **Unknown** (for example, the reader sent no lockfile): shown with an
   "applicability unknown" flag.
 
@@ -160,12 +160,18 @@ need git ancestry checks. These are cheap where the repository is present
 protocol must allow **client-side evaluation** of such predicates **[Inf]**.
 
 On `main`, default recall ranks active matching claims. `--history` includes
-matching earlier revisions. `--timeline` also includes history and orders
-matching assertions by recording time, breaking ties by log order. The
-half-open interval `--since START --before END` filters the time of the
-original assertion. Cards report the lifecycle status as it stands when
-read. Reconstructing everything agents believed at a past log offset is a
-separate design goal.
+matching superseded, invalidated and retracted claims. Forgotten claims stay
+excluded. `--timeline` includes history and sorts by recording time, oldest
+first, breaking ties in log order. `--latest` sorts newest first and reverses
+the tie order. It keeps the active-only default unless paired with
+`--history` or `--timeline`.
+
+The half-open interval `--since START --before END` filters the original
+assertion time. A later retraction changes the status shown on the card
+without moving it into a newer window. Recall orders matches before applying
+the card limit and token budget. `matched` counts all eligible matches and
+`omitted` counts those left out. Use the [change feed](operations.md#watching-durable-changes)
+to track changes by log offset, including multiple events at the same time.
 
 **Cost control [Inf]:** record time is mandatory and assigned by the log. Valid
 time is an **optional** field asserted by the writer, used as a filter, never

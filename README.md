@@ -122,13 +122,32 @@ hivemind remember "Billing now rolls out through a canary" --kind decision \
 hivemind recall --scope project:billing --about deploy:billing --timeline --since 7d
 ```
 
-`--timeline` includes historical revisions and orders their assertions oldest
-first, with current lifecycle labels. `--since` includes its lower bound and
-`--before` excludes its upper bound. Both accept a UTC date, UTC timestamp or
-lookback duration. For file evidence on a conditional create, store it with
-`hivemind put` and pass its hash through `--evidence-artifact`. The MCP tools expose
-the same options as `if_absent_about`, `evidence_artifacts`, `timeline`,
-`since`, and `before`. Restart the daemon with the matching build when upgrading.
+For file evidence on a conditional create, store it with `hivemind put` and
+pass its hash through `--evidence-artifact`. The MCP equivalents are
+`if_absent_about` and `evidence_artifacts`.
+
+### Pick up recent work on `main`
+
+To see the three newest active decisions from the last week, omit the search
+text. To review how one decision changed, include its earlier revisions.
+
+```sh
+hivemind recall --scope project:billing --kind decision --latest --since 7d --limit 3
+hivemind recall --scope project:billing --about deploy:billing --latest --history
+```
+
+| Goal | Recall options | Order |
+|---|---|---|
+| Find relevant active claims | Default | Relevance |
+| Read the newest active matches | `--latest` | Newest first |
+| Follow a decision from the start | `--timeline` | Oldest first, including history |
+| Review recent revisions | `--latest --history` | Newest first, including history |
+
+The time window uses each assertion's original recording time. `--since`
+includes its lower bound and `--before` excludes its upper bound. Both accept
+a UTC date, UTC timestamp or lookback duration. Cards show current status.
+To replay events, including retractions and feedback, use `watch --catch-up` below.
+See [MCP examples](docs/setup-mcp.md#recalling-recent-work) for agent calls.
 
 ## Follow a teammate's updates on `main`
 
