@@ -491,3 +491,123 @@ fn remote_watch_rejects_insecure_bearer_destinations_before_connecting() {
         assert!(!error.contains("test-bearer"));
     }
 }
+
+fn import_stdin(cmd: &mut Command, input: &str) -> std::process::Output {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = cmd
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn import_dry_run_validates_without_opening_a_store() {
+    let tmp = tempfile::tempdir().unwrap();
+    for (format, input) in [
+        ("markdown", "## One choice\n\n## Another choice\n"),
+        (
+            "jsonl",
+            r#"{"scope":"global","fact":"One choice"}
+
+{"scope":"global","fact":"Another choice"}"#,
+        ),
+    ] {
+        let dir = tmp.path().join(format);
+        let path = tmp.path().join("input");
+        std::fs::write(&path, input).unwrap();
+        let args = ["import", "--format", format];
+        let report = json(hivemind(&dir).args(args).arg("--dry-run").arg(&path));
+        assert_eq!(report, serde_json::json!({"dry_run":true,"would_import":2}));
+        assert!(run(hivemind(&dir).args(args).arg("--dry-run").arg(&path)).contains("dry-run: 2 "));
+        assert!(!dir.exists());
+
+        let real = import_stdin(hivemind(&dir).args(args).arg("--json"), input);
+        assert!(real.status.success(), "{real:?}");
+        let written: serde_json::Value = serde_json::from_slice(&real.stdout).unwrap();
+        assert_eq!(written["imported"], report["would_import"]);
+        assert_eq!(written["claims"].as_array().unwrap().len(), 2);
+        assert_eq!(json(hivemind(&dir).arg("stats"))["events"], 2);
+    }
+}
+
+#[test]
+fn import_invalid_later_claim_reports_location_before_any_write() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    json(hivemind(dir).args(["remember", "Existing claim", "--scope", "global"]));
+    for (format, input, location, reason) in [
+        (
+            "markdown",
+            "## Good\n\n## Bad\n- **scope:** `invalid`\n",
+            "Markdown section at line 3",
+            "invalid scope",
+        ),
+        (
+            "markdown",
+            "## Good\n##   \n",
+            "Markdown section at line 2",
+            "statement is empty",
+        ),
+        (
+            "jsonl",
+            r#"{"scope":"global","fact":"Good"}
+
+{"scope":"global","fact":"\u200b"}"#,
+            "JSONL line 3",
+            "statement is empty",
+        ),
+        (
+            "jsonl",
+            r#"{"scope":"global","fact":"Good"}
+{"scope":"global"}"#,
+            "JSONL line 2",
+            "missing field `fact`",
+        ),
+    ] {
+        let path = dir.join("input");
+        std::fs::write(&path, input).unwrap();
+        let args = ["import", "--format", format];
+        let dry = import_stdin(hivemind(dir).args(args).arg("--dry-run"), input);
+        let real = hivemind(dir).args(args).arg(&path).output().unwrap();
+        for result in [dry, real] {
+            assert!(!result.status.success());
+            let error = String::from_utf8(result.stderr).unwrap();
+            assert!(
+                error.contains(location) && error.contains(reason),
+                "{error}"
+            );
+        }
+        assert_eq!(json(hivemind(dir).arg("stats"))["events"], 1);
+    }
+}
+
+#[test]
+fn import_reports_acknowledged_prefix_on_capacity_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let output = import_stdin(
+        hivemind(tmp.path())
+            .env("HIVEMIND_MAX_CLAIMS", "1")
+            .args(["import", "--format", "markdown"]),
+        "## First\n## Second\n",
+    );
+    assert!(!output.status.success());
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        error.contains("line 2")
+            && error.contains("1 already imported")
+            && error.contains("capacity"),
+        "{error}"
+    );
+    assert_eq!(json(hivemind(tmp.path()).arg("stats"))["events"], 1);
+}

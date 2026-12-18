@@ -89,7 +89,10 @@ enum Command {
     /// Acquire, renew, release, or list leases with fencing tokens.
     #[command(subcommand)]
     Lease(LeaseCmd),
-    /// Import Copilot JSONL or markdown memories.
+    /// Import Copilot JSONL or Markdown memories.
+    ///
+    /// All records are validated before the first write. A disk or capacity
+    /// error can leave earlier records in the store.
     Import(ImportArgs),
     /// Export memories as Copilot JSONL or markdown.
     Export(ExportArgs),
@@ -532,7 +535,7 @@ struct ImportArgs {
     /// `jsonl` (Copilot) or `markdown`.
     #[arg(long, value_parser = ["jsonl", "markdown"], default_value = "jsonl")]
     format: String,
-    /// Validate and print counts without writing.
+    /// Validate and count records without opening a store. Use --json for would_import.
     #[arg(long)]
     dry_run: bool,
 }
@@ -608,6 +611,13 @@ fn main() -> ExitCode {
 fn run(cli: Cli) -> Result<()> {
     if let Command::Watch(args) = &cli.command {
         return watch_cli::run(cli.dir.as_deref(), args, cli.json, &actor(&cli));
+    }
+    // A dry run checks only the input. Do not create a store or contend with
+    // a running daemon just to validate a file.
+    if let Command::Import(args) = &cli.command
+        && args.dry_run
+    {
+        return run_import(None, args, &Output { json: cli.json });
     }
     let dir = match &cli.dir {
         Some(dir) => dir.clone(),
@@ -907,7 +917,7 @@ fn run(cli: Cli) -> Result<()> {
             out.receipt(&receipt, "recorded feedback")
         }
         Command::Lease(cmd) => run_lease(store, &actor, cmd, &out),
-        Command::Import(args) => run_import(store, &actor, args, &out),
+        Command::Import(args) => run_import(Some((store, &actor)), &args, &out),
         Command::Export(args) => run_export(store, args, &out),
         Command::Put(args) => {
             let (bytes, default_name) = if args.file == Path::new("-") {
@@ -1359,37 +1369,35 @@ fn run_via_daemon(
     }
 }
 
-fn run_import(store: &Store, actor: &Actor, args: ImportArgs, out: &Output) -> Result<()> {
-    let bytes = if args.file == Path::new("-") {
-        let mut buf = Vec::new();
-        io::stdin().read_to_end(&mut buf)?;
-        buf
+fn run_import(
+    destination: Option<(&Store, &Actor)>,
+    args: &ImportArgs,
+    out: &Output,
+) -> Result<()> {
+    let reader: Box<dyn io::BufRead> = if args.file == Path::new("-") {
+        Box::new(io::stdin().lock())
     } else {
-        fs::read(&args.file).with_context(|| format!("reading {}", args.file.display()))?
+        let file = fs::File::open(&args.file)
+            .with_context(|| format!("opening {}", args.file.display()))?;
+        Box::new(io::BufReader::new(file))
     };
-    let ids = match args.format.as_str() {
-        "jsonl" => {
-            let memories = hivemind::exchange::read_copilot_jsonl(bytes.as_slice())?;
-            let n = memories.len();
-            let ids =
-                hivemind::exchange::import_copilot_jsonl(store, actor, memories, args.dry_run)?;
-            if args.dry_run {
-                println!("dry-run: {n} Copilot JSONL memories would import");
-                return Ok(());
-            }
-            ids
+    let report = hivemind::exchange::import_reader(reader, &args.format, destination)
+        .with_context(|| format!("importing {}", args.file.display()))?;
+    if args.dry_run {
+        let n = report.validated;
+        if out.json {
+            return out.print_json(&serde_json::json!({"dry_run":true,"would_import":n}));
         }
-        "markdown" => {
-            let text = String::from_utf8(bytes).context("markdown import must be UTF-8")?;
-            let ids = hivemind::exchange::import_markdown(store, actor, &text, args.dry_run)?;
-            if args.dry_run {
-                println!("dry-run: markdown memories validated");
-                return Ok(());
-            }
-            ids
-        }
-        other => anyhow::bail!("unsupported import format `{other}`"),
-    };
+        let format = if args.format == "jsonl" {
+            "Copilot JSONL"
+        } else {
+            "Markdown"
+        };
+        let noun = if n == 1 { "memory" } else { "memories" };
+        println!("dry-run: {n} {format} {noun} would be imported");
+        return Ok(());
+    }
+    let ids = report.claims;
     if out.json {
         out.print_json(&serde_json::json!({ "imported": ids.len(), "claims": ids }))
     } else {

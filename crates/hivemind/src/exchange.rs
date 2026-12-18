@@ -6,7 +6,7 @@
 use std::fmt::Write as _;
 use std::io::{BufRead, Write};
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context as _, Result, anyhow, bail};
 use hivemind_core::{
     Actor, Citation, ClaimData, ClaimId, ClaimKind, Method, Origin, Provenance, Scope,
 };
@@ -51,31 +51,6 @@ impl From<&Citation> for CopilotCitation {
     }
 }
 
-impl CopilotCitation {
-    fn to_citation(&self) -> Option<Citation> {
-        match self {
-            CopilotCitation::Code {
-                file,
-                line_start,
-                line_end,
-            } => Some(Citation {
-                path: file.clone(),
-                start_line: *line_start,
-                end_line: *line_end,
-                ..Citation::default()
-            }),
-            CopilotCitation::Text { .. } => None,
-        }
-    }
-
-    fn to_quote(&self) -> Option<String> {
-        match self {
-            CopilotCitation::Text { text } => Some(text.clone()),
-            CopilotCitation::Code { .. } => None,
-        }
-    }
-}
-
 impl CopilotMemory {
     pub fn from_detail(detail: &ClaimDetail) -> Self {
         let mut citations: Vec<CopilotCitation> = detail
@@ -103,10 +78,7 @@ impl CopilotMemory {
     }
 
     pub fn into_claim_data(self) -> Result<ClaimData> {
-        let scope: Scope = self
-            .scope
-            .parse()
-            .map_err(|e| anyhow!("invalid scope `{}`: {e}", self.scope))?;
+        let scope: Scope = self.scope.parse()?;
         let mut data = ClaimData::new(ClaimKind::Fact, self.fact, scope);
         if let Some(subject) = self.subject
             && !subject.trim().is_empty()
@@ -121,11 +93,21 @@ impl CopilotMemory {
         }
         let mut citations = Vec::new();
         let mut quotes = Vec::new();
-        for c in self.citations {
-            if let Some(cite) = c.to_citation() {
-                citations.push(cite);
-            } else if let Some(q) = c.to_quote() {
-                quotes.push(hivemind_core::EvidenceRef::Quote(q));
+        for citation in self.citations {
+            match citation {
+                CopilotCitation::Code {
+                    file,
+                    line_start,
+                    line_end,
+                } => citations.push(Citation {
+                    path: file,
+                    start_line: line_start,
+                    end_line: line_end,
+                    ..Citation::default()
+                }),
+                CopilotCitation::Text { text } => {
+                    quotes.push(hivemind_core::EvidenceRef::Quote(text))
+                }
             }
         }
         data.provenance = Provenance {
@@ -143,17 +125,28 @@ impl CopilotMemory {
 /// Parse Copilot JSONL from a reader. Empty lines are skipped.
 pub fn read_copilot_jsonl(reader: impl BufRead) -> Result<Vec<CopilotMemory>> {
     let mut out = Vec::new();
-    for (i, line) in reader.lines().enumerate() {
-        let line = line?;
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let record: CopilotMemory =
-            serde_json::from_str(trimmed).map_err(|e| anyhow!("JSONL line {}: {e}", i + 1))?;
-        out.push(record);
-    }
+    for_each_jsonl(reader, |_, memory| {
+        out.push(memory);
+        Ok(())
+    })?;
     Ok(out)
+}
+
+fn for_each_jsonl(
+    reader: impl BufRead,
+    mut visit: impl FnMut(usize, CopilotMemory) -> Result<()>,
+) -> Result<()> {
+    for (i, line) in reader.lines().enumerate() {
+        let number = i + 1;
+        let line = line.with_context(|| format!("JSONL line {number}"))?;
+        let trimmed = line.trim();
+        if !trimmed.is_empty() {
+            let memory =
+                serde_json::from_str(trimmed).with_context(|| format!("JSONL line {number}"))?;
+            visit(number, memory)?;
+        }
+    }
+    Ok(())
 }
 
 pub fn write_copilot_jsonl(writer: &mut impl Write, memories: &[CopilotMemory]) -> Result<()> {
@@ -164,27 +157,104 @@ pub fn write_copilot_jsonl(writer: &mut impl Write, memories: &[CopilotMemory]) 
     Ok(())
 }
 
-/// Import Copilot JSONL records into the store. Returns claim ids written.
+/// A dry run validates the same records as an import and leaves `claims` empty.
+#[derive(Debug)]
+pub struct ImportReport {
+    pub validated: usize,
+    pub claims: Vec<ClaimId>,
+}
+
+// Keep validated claims only when writing. Dry runs discard each record
+// immediately, and neither mode needs a second pass over stdin.
+struct ImportBatch<'a> {
+    destination: Option<(&'a Store, &'a Actor)>,
+    location: &'static str,
+    validated: usize,
+    pending: Vec<(usize, ClaimData)>,
+}
+
+impl<'a> ImportBatch<'a> {
+    fn new(destination: Option<(&'a Store, &'a Actor)>, location: &'static str) -> Self {
+        Self {
+            destination,
+            location,
+            validated: 0,
+            pending: Vec::new(),
+        }
+    }
+
+    fn validate(&mut self, number: usize, memory: CopilotMemory) -> Result<()> {
+        let location = || format!("{} {number}", self.location);
+        let mut data = memory.into_claim_data().with_context(location)?;
+        Store::prepare_claim(&mut data).with_context(location)?;
+        self.validated += 1;
+        if self.destination.is_some() {
+            self.pending.push((number, data));
+        }
+        Ok(())
+    }
+
+    // No writes until every record passes validation. The store still
+    // acknowledges each write independently (e.g. disk or capacity errors).
+    fn finish(self) -> Result<ImportReport> {
+        let mut claims = Vec::with_capacity(self.pending.len());
+        if let Some((store, actor)) = self.destination {
+            for (number, data) in self.pending {
+                let receipt = store
+                    .remember(actor, Remember::new(data))
+                    .with_context(|| {
+                        format!(
+                            "writing {} {number} ({} already imported)",
+                            self.location,
+                            claims.len()
+                        )
+                    })?;
+                if let Some(id) = receipt.claim {
+                    claims.push(id);
+                }
+            }
+        }
+        Ok(ImportReport {
+            validated: self.validated,
+            claims,
+        })
+    }
+}
+
+/// Validate an entire JSONL or Markdown input before appending. Pass `None`
+/// for a streaming dry run that needs no store. A store error during a real
+/// import can leave earlier writes in place.
+pub fn import_reader(
+    reader: impl BufRead,
+    format: &str,
+    destination: Option<(&Store, &Actor)>,
+) -> Result<ImportReport> {
+    let mut batch = match format {
+        "jsonl" => ImportBatch::new(destination, "JSONL line"),
+        "markdown" => ImportBatch::new(destination, "Markdown section at line"),
+        other => bail!("unsupported import format `{other}`"),
+    };
+    let validate = |line, memory| batch.validate(line, memory);
+    if format == "jsonl" {
+        for_each_jsonl(reader, validate)?;
+    } else {
+        for_each_markdown(reader, validate)?;
+    }
+    batch.finish()
+}
+
+/// Import already parsed Copilot records. Returns claim IDs written.
 pub fn import_copilot_jsonl(
     store: &Store,
     actor: &Actor,
     memories: Vec<CopilotMemory>,
     dry_run: bool,
 ) -> Result<Vec<ClaimId>> {
-    let mut ids = Vec::new();
-    for memory in memories {
-        let data = memory.into_claim_data()?;
-        data.validate()
-            .map_err(|e| anyhow!("invalid imported claim: {e}"))?;
-        if dry_run {
-            continue;
-        }
-        let receipt = store.remember(actor, Remember::new(data))?;
-        if let Some(id) = receipt.claim {
-            ids.push(id);
-        }
+    let mut batch = ImportBatch::new((!dry_run).then_some((store, actor)), "Copilot record");
+    for (i, memory) in memories.into_iter().enumerate() {
+        batch.validate(i + 1, memory)?;
     }
-    Ok(ids)
+    Ok(batch.finish()?.claims)
 }
 
 /// Export active claims as Copilot JSONL.
@@ -249,14 +319,25 @@ pub fn import_markdown(
     text: &str,
     dry_run: bool,
 ) -> Result<Vec<ClaimId>> {
-    let mut memories = Vec::new();
+    let target = (!dry_run).then_some((store, actor));
+    Ok(import_reader(text.as_bytes(), "markdown", target)?.claims)
+}
+
+fn for_each_markdown(
+    reader: impl BufRead,
+    mut visit: impl FnMut(usize, CopilotMemory) -> Result<()>,
+) -> Result<()> {
     let mut current: Option<CopilotMemory> = None;
-    for line in text.lines() {
-        let line = line.trim_end();
-        if let Some(title) = line.strip_prefix("## ") {
+    let mut heading = 0;
+    for (i, line) in reader.lines().enumerate() {
+        let number = i + 1;
+        let line = line.with_context(|| format!("Markdown line {number}"))?;
+        if line == "##" || line.starts_with("## ") {
             if let Some(prev) = current.take() {
-                memories.push(prev);
+                visit(heading, prev)?;
             }
+            heading = number;
+            let title = &line[2..];
             current = Some(CopilotMemory {
                 scope: "global".into(),
                 subject: None,
@@ -279,7 +360,7 @@ pub fn import_markdown(
             let cite = strip_ticks(rest.trim());
             let parsed: Citation = cite
                 .parse()
-                .map_err(|e| anyhow!("bad citation `{cite}`: {e}"))?;
+                .map_err(|e| anyhow!("Markdown line {number}: bad citation `{cite}`: {e}"))?;
             mem.citations.push(CopilotCitation::from(&parsed));
         } else if let Some(rest) = line.strip_prefix("- **quote:**") {
             mem.citations.push(CopilotCitation::Text {
@@ -287,13 +368,10 @@ pub fn import_markdown(
             });
         }
     }
-    if let Some(prev) = current.take() {
-        memories.push(prev);
-    }
-    if memories.is_empty() {
+    let Some(last) = current else {
         bail!("no markdown memory sections found (expected `## fact` headings)");
-    }
-    import_copilot_jsonl(store, actor, memories, dry_run)
+    };
+    visit(heading, last)
 }
 
 fn strip_ticks(s: &str) -> &str {

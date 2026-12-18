@@ -227,6 +227,37 @@ grant). Access tokens are short-TTL; refresh tokens last until
 attribution uses the token subject, not env TOFU. See
 [SECURITY.md](../SECURITY.md) and [setup-mcp.md](setup-mcp.md).
 
+## Preview an import
+
+From the `main` build, use `--dry-run` to check a file, or pass `-` to read
+from stdin. The preview validates each record in turn without creating or
+opening a store. It works even while a daemon owns the destination.
+
+```sh
+demo=$(mktemp -d)
+printf '%s\n' '{"scope":"project:parser","subject":"comments","fact":"Offsets count bytes"}' \
+  > "$demo/notes.jsonl"
+hivemind --dir "$demo/store" --json import "$demo/notes.jsonl" --dry-run
+hivemind --dir "$demo/store" --json import "$demo/notes.jsonl"
+hivemind --dir "$demo/store" export --format markdown | hivemind --json import --format markdown --dry-run -
+```
+
+The two previews each report `{"dry_run":true,"would_import":1}`. Real
+imports return `imported` and `claims` in JSON. Copilot JSONL uses one
+object per line with `scope` and `fact`. Optional fields include `subject`,
+`reason` and `citations`. Markdown follows the output of `export` with a
+`##` heading per fact. Import only material suitable for repository facts.
+Exchange formats omit history and some metadata. Use a full backup for
+restores.
+
+For real imports and exports, stop the local daemon or target a different
+store. An import holds the validated claims in memory until the entire
+input passes. An invalid record identifies the line or section and leaves
+earlier records unwritten. Each subsequent write commits independently.
+Capacity or I/O failures can leave a partial import. Check the reported
+count and the destination before resuming to avoid duplicates. A dry run
+cannot check free space, remaining capacity or write access.
+
 ## Backup and sync
 
 **Complete store backup** (log segments, MANIFEST, and every live artifact blob):
