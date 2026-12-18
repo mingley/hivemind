@@ -10,6 +10,7 @@ import hashlib
 import itertools
 import json
 import socket
+from datetime import datetime, timezone
 from pathlib import Path
 from time import perf_counter_ns
 
@@ -61,6 +62,29 @@ def benchmark_browse(call):
         ("timeline_text", "recall", [{"timeline": True, "query": "build fails"}] * 20),
         ("ranked_global", "recall", [{}] * 20),
         ("ranked_text", "recall", [{"query": "build fails"}] * 20),
+    ])
+
+
+def benchmark_recent(call):
+    """Exercise latest-first reads and narrow time windows on a fixed fixture."""
+    end = call("hello", {})["next_offset"]
+    if not end:
+        raise ValueError("recent benchmark needs a nonempty store")
+    page = call("changes_since", {"from": max(0, end - 1000), "limit": 1})
+    millis = page["events"][0]["event"]["recorded_at"]
+    since = datetime.fromtimestamp(millis / 1000, timezone.utc).isoformat(timespec="milliseconds")
+    since = since.replace("+00:00", "Z")
+    projects = [{"scopes": [f"project:repo-{i}"], "latest": True} for i in range(20)] * 5
+    measure(call, [
+        ("latest_global", "recall", [{"latest": True}] * len(projects)),
+        ("latest_project", "recall", projects),
+        ("latest_recent", "recall", [{"latest": True, "since": since}] * len(projects)),
+        ("latest_project_recent", "recall", [dict(p, since=since) for p in projects]),
+        ("timeline_recent", "recall", [{"timeline": True, "since": since}] * len(projects)),
+        ("timeline_global", "recall", [{"timeline": True}] * len(projects)),
+        ("timeline_context", "recall", [
+            {"scopes": p["scopes"], "timeline": True, "ctx": [["os", "linux"]]} for p in projects
+        ]),
     ])
 
 
@@ -123,6 +147,7 @@ def main():
     cases = parser.add_mutually_exclusive_group()
     cases.add_argument("--feed", action="store_true", help="measure filtered change feed catch-up")
     cases.add_argument("--browse", action="store_true", help="measure timeline and ranked recall")
+    cases.add_argument("--recent", action="store_true", help="measure latest and bounded time windows")
     args = parser.parse_args()
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
         sock.settimeout(10)
@@ -142,6 +167,8 @@ def main():
                 benchmark_feed(call)
             elif args.browse:
                 benchmark_browse(call)
+            elif args.recent:
+                benchmark_recent(call)
             else:
                 benchmark(call)
 

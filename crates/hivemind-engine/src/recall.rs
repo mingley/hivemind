@@ -71,20 +71,6 @@ impl RecordedWindow {
     fn contains(self, at: Timestamp) -> bool {
         self.since.is_none_or(|start| start <= at) && self.before.is_none_or(|end| at < end)
     }
-
-    fn slice(self, state: &State) -> Option<&[ClaimRow]> {
-        if self.since.is_none() && self.before.is_none() {
-            return None;
-        }
-        let rows = state.chronological_claims()?;
-        let start = self
-            .since
-            .map_or(0, |t| rows.partition_point(|row| row.recorded_at < t));
-        let end = self.before.map_or(rows.len(), |t| {
-            rows.partition_point(|row| row.recorded_at < t)
-        });
-        Some(&rows[start..end])
-    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -102,6 +88,8 @@ pub struct Query {
     pub include_history: bool,
     /// Only return assertions recorded in this interval.
     pub recorded: RecordedWindow,
+    /// Inclusive log offset of the original assertion. Later updates do not move it.
+    pub since_offset: Option<u64>,
     /// Include history and order matches by recording time, breaking ties in log order.
     pub timeline: bool,
     /// Newest first, breaking ties in reverse log order. Does not imply history.
@@ -312,22 +300,28 @@ pub struct EdgeView {
 const RERANK_FACTOR: usize = 8;
 
 impl Query {
-    fn lexical_candidates(&self, state: &State) -> Vec<(u32, f32)> {
-        // A time-only browse can seek both endpoints in the existing row array.
-        // Unordered logs take the general path and apply the same bounds per row.
-        if self.text.trim().is_empty()
-            && self.about.is_empty()
-            && self.scopes.is_empty()
-            && let Some(rows) = self.recorded.slice(state)
-        {
-            return rows.iter().map(|row| (row.doc, 1.0)).collect();
+    // Assertion offsets are strictly increasing, even if the clock moved
+    // backwards. Only seek by timestamp when replay confirmed time order.
+    fn browse_range(&self, state: &State) -> std::ops::Range<usize> {
+        let mut end = state.claims.len();
+        let mut start = self.since_offset.map_or(0, |from| {
+            state.claims.partition_point(|row| row.offset < from)
+        });
+        if let Some(rows) = state.chronological_claims() {
+            if let Some(since) = self.recorded.since {
+                start += rows[start..].partition_point(|row| row.recorded_at < since);
+            }
+            if let Some(before) = self.recorded.before {
+                end = start + rows[start..].partition_point(|row| row.recorded_at < before);
+            }
         }
-        state.search_candidates(&self.text, &self.scopes, &self.about, self.include_history)
+        start..end
     }
 
     fn matches_row(&self, row: &ClaimRow) -> bool {
         row.status != Status::Forgotten
             && (self.include_history || row.status == Status::Active)
+            && self.since_offset.is_none_or(|from| row.offset >= from)
             && (self.scopes.is_empty() || self.scopes.contains(&row.scope))
             && (self.kinds.is_empty() || self.kinds.contains(&row.kind))
             && (self.about.is_empty()
@@ -350,9 +344,7 @@ pub(crate) enum RecallMode {
 
 pub(crate) fn recall(state: &State, query: &Query, mode: RecallMode, store_id: &str) -> Recall {
     if mode == RecallMode::SmallProjectBrief {
-        let postings = state.scope_postings(&query.scopes);
-        let candidates = postings.into_iter().flatten().map(|&doc| (doc, 1.0));
-        return rank_candidates(state, query, mode, candidates, store_id);
+        return browse(state, query, mode, store_id);
     }
     let vector_hits: Vec<(u32, f32)> = query
         .query_vector
@@ -372,7 +364,15 @@ pub(crate) fn recall(state: &State, query: &Query, mode: RecallMode, store_id: &
         .unwrap_or_default();
 
     let candidates: Vec<(u32, f32)> = if vector_hits.is_empty() {
-        query.lexical_candidates(state)
+        if query.text.trim().is_empty() && query.about.is_empty() {
+            return browse(state, query, mode, store_id);
+        }
+        state.search_candidates(
+            &query.text,
+            &query.scopes,
+            &query.about,
+            query.include_history,
+        )
     } else if query.text.trim().is_empty() {
         vector_hits
     } else {
@@ -383,7 +383,67 @@ pub(crate) fn recall(state: &State, query: &Query, mode: RecallMode, store_id: &
         vector::rrf_fuse(&lexical, &vector_hits, RRF_K)
     };
 
-    rank_candidates(state, query, mode, candidates.into_iter(), store_id)
+    rank_candidates(
+        state,
+        query,
+        mode,
+        candidates.into_iter(),
+        CandidateOrder::Arbitrary,
+        store_id,
+    )
+}
+
+enum CandidateOrder {
+    Arbitrary,
+    Chronological { matched: Option<usize> },
+}
+
+fn browse(state: &State, query: &Query, mode: RecallMode, store_id: &str) -> Recall {
+    let range = query.browse_range(state);
+    let order = |total, in_window| {
+        // Concatenating multiple scope lists does not preserve log order.
+        if mode != RecallMode::Search
+            || !(query.timeline || query.latest)
+            || query.scopes.len() > 1
+            || state.chronological_claims().is_none()
+        {
+            return CandidateOrder::Arbitrary;
+        }
+        // An unfiltered scope has an exact count. A partial slice has one
+        // too when every posting in the full list is visible.
+        let visible = state.visible_count(query.scopes.first(), query.include_history);
+        let matched = if !query.kinds.is_empty()
+            || (!query.context.is_empty() && !query.include_inapplicable)
+        {
+            None
+        } else if total == in_window {
+            Some(visible)
+        } else if total == visible {
+            Some(in_window)
+        } else {
+            None
+        };
+        CandidateOrder::Chronological { matched }
+    };
+    if query.scopes.is_empty() && mode != RecallMode::SmallProjectBrief {
+        let order = order(state.claims.len(), range.len());
+        let candidates = range.map(|doc| (doc as u32, 1.0));
+        return rank_candidates(state, query, mode, candidates, order, store_id);
+    }
+
+    let mut postings = state.scope_postings(&query.scopes);
+    let total = postings.first().map_or(0, |p| p.len());
+    for docs in &mut postings {
+        if range.start > 0 {
+            *docs = &docs[docs.partition_point(|&doc| (doc as usize) < range.start)..];
+        }
+        if range.end < state.claims.len() {
+            *docs = &docs[..docs.partition_point(|&doc| (doc as usize) < range.end)];
+        }
+    }
+    let order = order(total, postings.first().map_or(0, |p| p.len()));
+    let candidates = postings.into_iter().flatten().map(|&doc| (doc, 1.0));
+    rank_candidates(state, query, mode, candidates, order, store_id)
 }
 
 // State interns common condition sets. Within one read, identical maps can
@@ -415,7 +475,8 @@ fn rank_candidates(
     state: &State,
     query: &Query,
     mode: RecallMode,
-    candidates: impl Iterator<Item = (u32, f32)>,
+    candidates: impl DoubleEndedIterator<Item = (u32, f32)>,
+    order: CandidateOrder,
     store_id: &str,
 ) -> Recall {
     let now = query.now.unwrap_or_else(Timestamp::now);
@@ -445,32 +506,43 @@ fn rank_candidates(
     } else {
         usize::MAX
     };
-    let mut ranked: Vec<_> = candidates
-        .filter_map(|(doc, base)| {
-            let row = state.claims.get(doc as usize)?;
-            if !query.matches_row(row)
-                || (mode != RecallMode::Search && state.read_taints_session(row))
-            {
-                return None;
-            }
-            // No context means every conditional claim is unknown, never a mismatch.
-            if select_by_time && (query.context.is_empty() || query.include_inapplicable) {
-                return Some((doc, base));
-            }
-            let applicability = conditions.evaluate(&row.applies_when);
-            if applicability.is_mismatch() && !query.include_inapplicable {
-                return None;
-            }
-            let prior = if select_by_time {
-                base
+    let mut eligible = candidates.filter_map(|(doc, base)| {
+        let row = state.claims.get(doc as usize)?;
+        if !query.matches_row(row) || (mode != RecallMode::Search && state.read_taints_session(row))
+        {
+            return None;
+        }
+        // No context means every conditional claim is unknown, never a mismatch.
+        if select_by_time && (query.context.is_empty() || query.include_inapplicable) {
+            return Some((doc, base));
+        }
+        let applicability = conditions.evaluate(&row.applies_when);
+        if applicability.is_mismatch() && !query.include_inapplicable {
+            return None;
+        }
+        let prior = if select_by_time {
+            base
+        } else {
+            score(row, base, applicability)
+        };
+        Some((doc, prior))
+    });
+    let (mut ranked, matched) =
+        if select_by_time && let CandidateOrder::Chronological { matched } = order {
+            // Keep at most one page, working from the appropriate end. Filtered
+            // reads still count every eligible match for the omitted count.
+            let page: Vec<_> = if query.latest {
+                eligible.by_ref().rev().take(limit).collect()
             } else {
-                score(row, base, applicability)
+                eligible.by_ref().take(limit).collect()
             };
-            Some((doc, prior))
-        })
-        .take(cap)
-        .collect();
-    let matched = ranked.len();
+            let matched = matched.unwrap_or_else(|| page.len() + eligible.count());
+            (page, matched)
+        } else {
+            let ranked: Vec<_> = eligible.take(cap).collect();
+            let matched = ranked.len();
+            (ranked, matched)
+        };
     let keep = if select_by_time {
         limit
     } else if chronological {
@@ -517,7 +589,7 @@ fn rank_candidates(
     if let Some(min) = query.min_score {
         cards.retain(|c| c.score >= min);
     }
-    if chronological {
+    if chronological && !(select_by_time && matches!(order, CandidateOrder::Chronological { .. })) {
         cards.sort_by_cached_key(|c| (c.recorded_at, state.row(&c.id).map(|r| r.doc)));
         if query.latest {
             cards.reverse();

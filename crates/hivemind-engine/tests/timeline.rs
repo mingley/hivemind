@@ -1,14 +1,17 @@
 use hivemind_core::{
-    Actor, ClaimData, ClaimId, ClaimKind, EVENT_VERSION, Event, EventBody, EventId, Scope, Status,
-    Timestamp,
+    Actor, ClaimData, ClaimId, ClaimKind, EVENT_VERSION, Event, EventBody, EventId, RetractReason,
+    Scope, Status, Timestamp,
 };
 use hivemind_engine::{
     Durability, Options, Query, RecordedWindow, Remember, Store, encode, log::Log,
 };
 
-#[test]
-fn timeline_selects_by_assertion_time_before_the_limit_and_uses_log_order_for_ties() {
-    let tmp = tempfile::tempdir().unwrap();
+fn write_timeline(
+    tmp: &tempfile::TempDir,
+    scope: &Scope,
+    start: Timestamp,
+    days: &[i64],
+) -> Vec<ClaimId> {
     drop(Store::open(tmp.path(), Options::default()).unwrap());
     let (mut log, _) = Log::open(
         &tmp.path().join("log"),
@@ -17,12 +20,8 @@ fn timeline_selects_by_assertion_time_before_the_limit_and_uses_log_order_for_ti
         |_, _| Ok(()),
     )
     .unwrap();
-    let start = Timestamp::parse_lookback("2026-11-01", Timestamp::now()).unwrap();
-    let scope: Scope = "project:billing".parse().unwrap();
     let mut ids = Vec::new();
-    // The clock moves backwards on the second record and the first two
-    // chronological records have the same timestamp.
-    for (i, day) in [3, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9].into_iter().enumerate() {
+    for (i, &day) in days.iter().enumerate() {
         let id = ClaimId::generate();
         let mut data = ClaimData::new(
             ClaimKind::Decision,
@@ -45,7 +44,17 @@ fn timeline_selects_by_assertion_time_before_the_limit_and_uses_log_order_for_ti
         log.append(&[encode(&event).unwrap()]).unwrap();
         ids.push(id);
     }
-    drop(log);
+    ids
+}
+
+#[test]
+fn timeline_selects_by_assertion_time_before_the_limit_and_uses_log_order_for_ties() {
+    let tmp = tempfile::tempdir().unwrap();
+    let start = Timestamp::parse_lookback("2026-11-01", Timestamp::now()).unwrap();
+    let scope: Scope = "project:billing".parse().unwrap();
+    // The clock moves backwards on the second record and the first two
+    // chronological records have the same timestamp.
+    let ids = write_timeline(&tmp, &scope, start, &[3, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
     let store = Store::open(tmp.path(), Options::default()).unwrap();
     let query = Query {
         timeline: true,
@@ -88,6 +97,18 @@ fn timeline_selects_by_assertion_time_before_the_limit_and_uses_log_order_for_ti
         filtered.cards.iter().map(|c| c.id).collect::<Vec<_>>(),
         ids[1..4]
     );
+    // Seeking by offset remains valid after a clock rollback. The first
+    // tied record falls outside the offset range, even for neighbor expansion.
+    let resumed = store.recall(&Query {
+        recorded: window,
+        scopes: vec![scope],
+        about: Vec::new(),
+        since_offset: Some(2),
+        temporal_neighbors: Some(20),
+        ..query.clone()
+    });
+    assert_eq!(resumed.matched, 2);
+    assert_eq!([resumed.cards[0].id, resumed.cards[1].id], [ids[2], ids[3]]);
     let live = store.recall(&Query {
         timeline: false,
         latest: true,
@@ -97,6 +118,123 @@ fn timeline_selects_by_assertion_time_before_the_limit_and_uses_log_order_for_ti
     assert_eq!(live.matched, 2);
     assert_eq!([live.cards[0].id, live.cards[1].id], [ids[3], ids[2]]);
     assert!(live.cards.iter().all(|c| c.status == Status::Active));
+}
+
+#[test]
+fn ordered_scopes_intersect_offset_and_recording_bounds_including_ties() {
+    let tmp = tempfile::tempdir().unwrap();
+    let start = Timestamp::parse_lookback("2026-11-01", Timestamp::now()).unwrap();
+    let scope: Scope = "project:billing".parse().unwrap();
+    let ids = write_timeline(&tmp, &scope, start, &[0, 1, 1, 2, 2, 3, 3]);
+    let store = Store::open(tmp.path(), Options::default()).unwrap();
+    let query = Query {
+        scopes: vec![scope],
+        timeline: true,
+        recorded: RecordedWindow::new(Some(start.plus_days(1)), Some(start.plus_days(3))).unwrap(),
+        limit: Some(1),
+        ..Query::default()
+    };
+    let oldest = store.recall(&query);
+    assert_eq!((oldest.matched, oldest.omitted), (4, 3));
+    assert_eq!(oldest.cards[0].id, ids[1]);
+    let newest = store.recall(&Query {
+        latest: true,
+        since_offset: Some(2),
+        ..query.clone()
+    });
+    assert_eq!((newest.matched, newest.omitted), (3, 2));
+    assert_eq!(newest.cards[0].id, ids[4]);
+    let past_end = store.recall(&Query {
+        since_offset: Some(6),
+        ..query
+    });
+    assert_eq!((past_end.matched, past_end.omitted), (0, 0));
+}
+
+#[test]
+fn ordered_pages_count_visible_claims_across_status_changes_and_replay() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path(), Options::default()).unwrap();
+    let actor = Actor::agent("writer");
+    let a: Scope = "project:a".parse().unwrap();
+    let b: Scope = "project:b".parse().unwrap();
+    let write = |scope: &Scope, text: &str, supersedes| {
+        let mut req = Remember::new(ClaimData::new(ClaimKind::Fact, text, scope.clone()));
+        req.supersedes = supersedes;
+        store.remember(&actor, req).unwrap().claim.unwrap()
+    };
+    let old = write(&a, "Old build rule", vec![]);
+    let invalid = write(&b, "Temporary rule", vec![]);
+    let current = write(&a, "Current rule", vec![old]);
+    let wrong = write(&a, "Incorrect rule", vec![]);
+    let erased = write(&a, "Draft rule", vec![]);
+    store
+        .retract(&actor, wrong, RetractReason::Wrong, "typo", None, None)
+        .unwrap();
+    store
+        .invalidate(&actor, invalid, None, "expired", None)
+        .unwrap();
+    store.forget(&actor, old, "obsolete", None).unwrap();
+    store.forget(&actor, erased, "unused", None).unwrap();
+    let cursor = store.next_offset();
+    let newest_a = write(&a, "Recently added", vec![]);
+    let newest_b = write(&b, "Last addition", vec![]);
+
+    let check = |store: &Store| {
+        for (scopes, history, from, count, newest) in [
+            (vec![], false, None, 3, newest_b),
+            (vec![], true, None, 5, newest_b),
+            (vec![a.clone()], false, None, 2, newest_a),
+            (vec![a.clone()], true, None, 3, newest_a),
+            (vec![b.clone()], false, None, 1, newest_b),
+            (vec![b.clone()], true, None, 2, newest_b),
+            // A cursor is an event offset, independent of omitted lifecycle records.
+            (vec![], true, Some(cursor - 1), 2, newest_b),
+            (vec![a.clone()], true, Some(cursor), 1, newest_a),
+        ] {
+            for latest in [true, false] {
+                let query = Query {
+                    scopes: scopes.clone(),
+                    timeline: history,
+                    latest,
+                    since_offset: from,
+                    now: Some(Timestamp::now()),
+                    limit: Some(1),
+                    ..Query::default()
+                };
+                let page = store.recall(&query);
+                assert_eq!((page.matched, page.omitted), (count, count - 1));
+                if latest {
+                    assert_eq!(page.cards[0].id, newest);
+                }
+                let all = store.recall(&Query {
+                    min_score: Some(0.0),
+                    ..query
+                });
+                assert_eq!(
+                    serde_json::to_value(page).unwrap(),
+                    serde_json::to_value(all).unwrap()
+                );
+            }
+        }
+        let empty = store.recall(&Query {
+            timeline: true,
+            scopes: vec![a.clone()],
+            since_offset: Some(cursor + 1),
+            ..Query::default()
+        });
+        assert_eq!((empty.matched, empty.omitted), (0, 0));
+        let earliest = store.recall(&Query {
+            timeline: true,
+            scopes: vec![a.clone()],
+            limit: Some(1),
+            ..Query::default()
+        });
+        assert_eq!(earliest.cards[0].id, current);
+    };
+    check(&store);
+    drop(store);
+    check(&Store::open(tmp.path(), Options::default()).unwrap());
 }
 
 #[test]

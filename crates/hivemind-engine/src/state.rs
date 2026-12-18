@@ -227,6 +227,13 @@ impl Interner {
     }
 }
 
+#[derive(Debug, Default)]
+struct ScopeClaims {
+    // Includes historical claims; forgetting removes a posting.
+    docs: SmallVec<[u32; 1]>,
+    active: usize,
+}
+
 #[derive(Debug)]
 pub struct State {
     condition_sets: HashMap<BTreeMap<String, String>, Arc<BTreeMap<String, String>>>,
@@ -236,7 +243,9 @@ pub struct State {
     // UUID byte order is also hexadecimal prefix order. One index serves both
     // full IDs and prefix ranges regardless of claim insertion order.
     by_id: BTreeMap<ClaimId, u32>,
-    by_scope: HashMap<Scope, SmallVec<[u32; 1]>>,
+    by_scope: HashMap<Scope, ScopeClaims>,
+    active: usize,
+    forgotten: usize,
     pub(crate) by_entity: HashMap<Arc<str>, SmallVec<[u32; 1]>>,
     pub(crate) edges: Vec<EdgeRow>,
     edges_by_claim: HashMap<ClaimId, Vec<u32>>,
@@ -280,6 +289,8 @@ impl State {
             recorded_in_order: true,
             by_id: BTreeMap::new(),
             by_scope: HashMap::new(),
+            active: 0,
+            forgotten: 0,
             by_entity: HashMap::new(),
             edges: Vec::new(),
             edges_by_claim: HashMap::new(),
@@ -317,11 +328,35 @@ impl State {
             .map(|doc| &mut self.claims[doc as usize])
     }
 
+    // Keep status and the counts used by ordered reads in sync during replay.
+    fn deactivate(&mut self, id: &ClaimId, status: Status) -> Option<&mut ClaimRow> {
+        debug_assert_ne!(status, Status::Active);
+        let doc = *self.by_id.get(id)?;
+        let row = &mut self.claims[doc as usize];
+        // Only the first replacement wins. An old claim may still be
+        // retracted or forgotten without another change to the active count.
+        if status == Status::Superseded && row.status != Status::Active {
+            return None;
+        }
+        if row.status == Status::Active {
+            self.active -= 1;
+            self.by_scope
+                .get_mut(&row.scope)
+                .expect("active scope")
+                .active -= 1;
+        }
+        if row.status != Status::Forgotten {
+            self.forgotten += usize::from(status == Status::Forgotten);
+            row.status = status;
+        }
+        Some(row)
+    }
+
     /// Return a current claim for an exact entity in one scope. Search from recent
     /// IDs first so a long supersession history is cheap to check.
     pub(crate) fn active_about_in_scope(&self, entity: &str, scope: &Scope) -> Option<ClaimId> {
         let entities = self.by_entity.get(entity)?;
-        let scopes = self.by_scope.get(scope)?;
+        let scopes = &self.by_scope.get(scope)?.docs;
         let (short, long) = if entities.len() <= scopes.len() {
             (entities, scopes)
         } else {
@@ -343,8 +378,23 @@ impl State {
 
     pub(crate) fn scope_postings(&self, scopes: &[Scope]) -> SmallVec<[&[u32]; 4]> {
         posting_lists(scopes, |scope| {
-            self.by_scope.get(scope).map(SmallVec::as_slice)
+            self.by_scope.get(scope).map(|s| s.docs.as_slice())
         })
+    }
+
+    /// Number of rows eligible by status, before further query filters.
+    pub(crate) fn visible_count(&self, scope: Option<&Scope>, history: bool) -> usize {
+        if let Some(scope) = scope {
+            return self
+                .by_scope
+                .get(scope)
+                .map_or(0, |s| if history { s.docs.len() } else { s.active });
+        }
+        if history {
+            self.claims.len() - self.forgotten
+        } else {
+            self.active
+        }
     }
 
     pub(crate) fn search_candidates(
@@ -419,7 +469,8 @@ impl State {
         self.lexical.clear_doc(doc);
         self.vectors.remove(doc);
         let scope = &self.claims[doc as usize].scope;
-        if let Some(docs) = self.by_scope.get_mut(scope) {
+        if let Some(postings) = self.by_scope.get_mut(scope) {
+            let docs = &mut postings.docs;
             if let Ok(index) = docs.binary_search(&doc) {
                 docs.remove(index);
             }
@@ -455,7 +506,6 @@ impl State {
         }
 
         if let Some(row) = self.row_mut(claim) {
-            row.status = Status::Forgotten;
             row.statement_cache.clear();
             row.statement_truncated = false;
             row.applies_when = Arc::default();
@@ -524,10 +574,7 @@ impl State {
                 } else {
                     self.insert_claim(offset, event, *claim, supersedes, data);
                     for old in supersedes {
-                        if let Some(row) = self.row_mut(old)
-                            && row.status == Status::Active
-                        {
-                            row.status = Status::Superseded;
+                        if let Some(row) = self.deactivate(old, Status::Superseded) {
                             row.superseded_by = Some(*claim);
                             row.superseded_at = Some(at);
                         }
@@ -538,9 +585,8 @@ impl State {
                 claim,
                 at: when,
                 reason,
-            } => match self.row_mut(claim) {
+            } => match self.deactivate(claim, Status::Invalidated) {
                 Some(row) if row.status != Status::Forgotten => {
-                    row.status = Status::Invalidated;
                     row.invalidation = Some(Box::new(Invalidation {
                         at: *when,
                         reason: reason.clone(),
@@ -556,9 +602,8 @@ impl State {
                 reason,
                 note,
                 corrected_by,
-            } => match self.row_mut(claim) {
+            } => match self.deactivate(claim, Status::Retracted) {
                 Some(row) if row.status != Status::Forgotten => {
-                    row.status = Status::Retracted;
                     row.retraction = Some(Box::new(Retraction {
                         reason: *reason,
                         note: note.clone(),
@@ -693,8 +738,9 @@ impl State {
                 claim,
                 reason,
                 purged_blobs,
-            } => match self.row(claim).map(|r| r.doc) {
-                Some(doc) => {
+            } => match self.deactivate(claim, Status::Forgotten) {
+                Some(row) => {
+                    let doc = row.doc;
                     self.shred_claim(claim, doc, reason, at, &by, purged_blobs);
                 }
                 None => known = false,
@@ -782,7 +828,10 @@ impl State {
             }
         }
         let scope = self.intern_scope(&data.scope);
-        self.by_scope.entry(scope.clone()).or_default().push(doc);
+        let postings = self.by_scope.entry(scope.clone()).or_default();
+        postings.docs.push(doc);
+        postings.active += 1;
+        self.active += 1;
         let (statement_cache, statement_truncated) =
             truncate_statement(&data.statement, STATEMENT_CACHE_CHARS);
         let author_agent = event.actor.agent.as_deref().map(|a| self.intern.intern(a));
@@ -1093,6 +1142,8 @@ mod tests {
         });
         assert_eq!(state.row(&claim).unwrap().status, Status::Forgotten);
         assert!(!state.by_scope.contains_key(&scope));
+        assert_eq!(state.visible_count(None, true), 0);
+        assert_eq!(state.visible_count(None, false), 0);
     }
 
     #[test]
