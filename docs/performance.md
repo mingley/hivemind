@@ -1,5 +1,51 @@
 # Performance
 
+## Newest and oldest claims
+
+Asking for the newest eight active claims in a 100,000-claim store took
+**0.324 ms** at the median through a warm local daemon. The previous build
+took 2.460 ms. Searching one project dropped from 0.687 to 0.318 ms.
+
+| Request | Mean matches | `e18dc14` | `96990bc` |
+|---|---:|---:|---:|
+| `--latest` across projects | 100,000 | 2.460 ms | 0.324 ms |
+| `--latest` in one project | 5,000 | 0.687 ms | 0.318 ms |
+| `--latest --since` across projects | 1,025 | 0.388 ms | 0.320 ms |
+| `--latest --since` in one project | 51.25 | 0.669 ms | 0.344 ms |
+| `--timeline --since` across projects | 1,025 | 0.393 ms | 0.385 ms |
+| `--timeline` across projects | 100,000 | 2.561 ms | 0.334 ms |
+| Project timeline with `--ctx os=linux` | 1,673.05 | 0.846 ms | 0.885 ms |
+
+**Where it helps.** When recorded timestamps are in order, a global or
+single-project browse can read from the requested end, keep one page of
+candidates and reuse active or historical counts. Narrow windows seek into
+the existing rows and project indexes. Assertion offsets stay ordered even
+after a clock rollback. A time-ordered read then compares timestamps
+explicitly. These changes require no log migration.
+
+**Where it still scans.** Counting context or kind matches can require
+checking the whole window. The context-filtered timeline took about 5%
+longer in this sample. The short global timeline showed little change.
+Text search, mixed project lists and relevance ranking use separate
+selection paths. The table measures the default lexical setup.
+
+**Reproduction.** Use the [synthetic fixture below](#catching-up-on-filtered-changes)
+and run `python3 scripts/bench-daemon.py --recent STORE` with the same script
+and store for each daemon. The script selects the timestamp of the assertion
+1,000 events from the end for `--since`. Ties can include extra claims.
+Project cases rotate through all 20 projects. Each cell is the median of
+six run medians, with 100 requests per run. We ran three rounds per process
+and reversed the build order for the second pair on Linux x86-64 with
+a four-CPU quota, Xeon Platinum 8573C and Rust 1.100.1. Timing includes
+the Unix socket round trip and JSON decoding. Startup and result hashing
+are excluded.
+
+All seven cases returned matching digests across both builds after removing
+wall-clock-dependent scores. A separate engine comparison with
+`bench --lookup-store STORE` fixed the clock and matched all eight result
+digests, including scores and order for 44 ranking and timeline probes.
+Replay used 115.9 MiB in both runs on this fixture.
+
 ## Browsing by time and relevance
 
 We compared `c731c06` and `9c69d9c` on one read-only log of

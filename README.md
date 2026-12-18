@@ -1,75 +1,23 @@
 # hivemind
 
-**A collective, durable memory for AI agents: a shared computational
-hippocampus, written in Rust.**
+**Durable shared memory for coding agents, written in Rust.**
 
-hivemind lets many agents (Claude Code, Copilot, Codex, Cursor, custom agents)
-preserve, share, update, and retrieve what they learn across sessions,
-projects, and machines. The goal is **better agent outcomes per unit of compute
-and tokens**, with enough provenance that agents can verify what they
-retrieve. It runs locally on a laptop or as an authenticated shared server.
-Workers can [follow preferences, decisions and handoffs as they change](#follow-a-teammates-updates-on-main).
+Save a decision with the code that supports it. Let the next agent pick up
+the work, see what changed since its last turn, and check whether the
+decision still applies. Hivemind runs locally or on a shared server. Its
+default search needs no model or external database.
 
 [Build from source](#try-it) · [Install v0.2.0](docs/quickstart.md) ·
-[Catch up after working offline](docs/operations.md#catch-up-and-resume) ·
-[Connect an agent](docs/setup-mcp.md)
+[Connect an agent](docs/setup-mcp.md) · [Run a server](docs/operations.md)
 
-> **Foundation milestones (2026-11-16):** M0–M6 are built and tested (engine, daemon/MCP,
-> `hivebench`, citations/leases/import-export, hybrid retrieval, shared HTTP +
-> MCP Streamable HTTP + OAuth 2.1 + gRPC, tenant partitions, sync queue/cursor,
-> segment backup, projection snapshots, mmap lexical segments, LSH ANN,
-> deterministic sim). **Ops surfaces landed:** CI installs `protoc` then
-> fmt/clippy/tests, Linux release artifacts, `/health` plus additive `/readyz`
-> `/metrics`, JSON logging via env, and a minimal Dockerfile — see
-> [docs/operations.md](docs/operations.md) and [SECURITY.md](SECURITY.md).
-> Local agents use `hivemind mcp` → `hivemindd`; remote/team use
-> `hivemind serve`. **Local MCP path proven for Claude Code** (MCP runs
-> outside its Bash sandbox): [docs/setup-mcp.md](docs/setup-mcp.md). Tenant grants, admin-only OAuth approval/backup, complete restore, and erasure failure handling are enforced. This is
-> shared-memory software for bounded single-node team deployments — **not** a claim of multi-node HA, legal certification, or closed
-> outcome-eval science. See [Residual risks](#residual-risks).
-
-## What makes it different
-
-- **One integrated system, all Rust:** our own log-structured storage engine,
-  indexes, retrieval, and protocols. It is not a glue layer over other
-  services ([decisions](docs/04-architecture-and-decisions.md)).
-- **Evidence, not instructions.** Every memory carries provenance, citations,
-  and a trust tier. Results say whether a memory's cited code still matches,
-  and the current code always wins.
-- **Correct over time.** Supersession, retraction, and invalidation are
-  distinct operations. Validity can depend on versions ("applies while
-  `openssl-sys` is 0.9.x on macOS arm64"), not only dates.
-- **Cheap by default.** No LLM is needed to write or read. Retrieval is
-  code-aware BM25 (vectors optional) and returns compact cards first, with full
-  evidence on demand.
-- **Multi-agent by design:** scopes (agent, project, team, global), a change
-  feed, leases with fencing tokens, and structured handoffs.
-- **Hippocampus-inspired where it pays:** fast episodic capture, slow optional
-  consolidation, and an index of cards that points to full evidence. Each
-  mechanism is tested, not assumed ([08](docs/08-hippocampal-design.md)).
-
-## Documents
-
-| # | Document | Contents |
-|---|---|---|
-| 01 | [Problem and goals](docs/01-problem-and-goals.md) | Problem, goals, non-goals, provisional targets, definitions, evidence labels |
-| 02 | [Landscape](docs/02-landscape.md) | What exists, what it does and doesn't do, and what we take from it |
-| 03 | [Memory model](docs/03-memory-model.md) | Logical model, lifecycle operations, trust, scopes, retrieval contract, six worked coding-agent examples |
-| 04 | [Architecture and decisions](docs/04-architecture-and-decisions.md) | Decision record, engine design, durability contract, staged path to distribution, risks |
-| 05 | [Evaluation plan](docs/05-evaluation-plan.md) | Memory quality, system performance, and cost per successful task, measured together against fair baselines |
-| 06 | [Build plan](docs/06-build-plan.md) | Historical M0–M6 milestones, what each proved / didn't, open questions |
-| 07 | [Falsification experiments](docs/07-falsification-experiments.md) | Prioritized experiments that could overturn design bets early |
-| 08 | [Hippocampal design](docs/08-hippocampal-design.md) | Which ideas from hippocampal research become mechanisms, and how each is tested |
-| — | [MCP setup](docs/setup-mcp.md) | Build `hivemind` / `hivemindd`, configure Claude Code, Codex CLI, and Copilot CLI |
-| — | [Operations](docs/operations.md) | Run, backup, sync, health/metrics, auth env, release binaries, container |
-| — | [SECURITY.md](SECURITY.md) | Shared-service threat model: secrets, TLS proxy contract, tenants, tokens |
-| — | [hivebench scenarios](scenarios/README.md) | M2 seed scenarios for offline retrieval and controlled token ledger |
-| — | [hivebench ledger](docs/hivebench-ledger.md) | Controlled loop: measured vs estimated token categories |
-
-The [`research/`](research/) directory holds the sourced research reports these
-documents build on. Every external claim is labeled **[V]** verified, **[C]**
-claim, **[I]** independent, **[Inf]** inference, or **[?]** open, with links and
-the date checked (2026-11-10).
+| I want to… | Start with |
+|---|---|
+| Pass work between agents | [Use a lease and an incremental brief](#hand-work-to-another-agent) |
+| Find the newest decision or review its history | [Browse recent work](#pick-up-recent-work-on-main) |
+| Create one decision per subject | [Guard a write](#share-a-decision-by-subject-on-main) |
+| Process every update, including retractions | [Watch and resume](docs/operations.md#catch-up-and-resume) |
+| Check a JSONL or Markdown file before importing | [Preview an import](docs/operations.md#preview-an-import) |
+| Check latency and memory use | [See measured workloads](docs/performance.md) |
 
 ## Try it
 
@@ -98,6 +46,41 @@ The macOS query finds the fix. The Linux query excludes it because the
 conditions differ. For your own projects, omit `--dir` to use the default
 `~/.hivemind/store`, or set `HIVEMIND_DIR` in each terminal. Run
 `hivemind --help` for all commands or [connect an agent](docs/setup-mcp.md).
+
+### Hand work to another agent
+
+Build from `main` for this example. Two agents share a temporary store. The
+reviewer saves a starting point. The writer reserves one task and records
+what the reviewer should do next.
+
+```bash
+demo=$(mktemp -d)
+checkpoint=$(hivemind --dir "$demo" --as reviewer --json brief --scope project:parser)
+token=$(hivemind --dir "$demo" --as writer --json lease acquire parser:comments \
+  --ttl-secs 300 | jq -er .lease.token)
+
+hivemind --dir "$demo" --as writer remember "Comment parsing is ready for review" \
+  --scope project:parser --kind handoff --lease parser:comments --lease-token "$token" \
+  --field goal="Preserve source locations" --field done="Added byte offsets" \
+  --field remaining="Check multibyte input" --field next_step="Run the UTF-8 fixtures" \
+  --idempotency-key "comments-handoff-$token"
+hivemind --dir "$demo" --as writer lease release parser:comments "$token"
+
+hivemind --dir "$demo" --as reviewer brief --scope project:parser --kind handoff \
+  --store-id "$(jq -r .store_id <<<"$checkpoint")" \
+  --since-offset "$(jq -r .as_of_offset <<<"$checkpoint")"
+```
+
+The last command includes the new handoff and its next step. Use `--json`
+to save another checkpoint. The brief ranks active, trusted claims within a
+token budget. Use [`watch`](#follow-a-teammates-updates-on-main) when you
+need every event, including changes to earlier claims.
+
+The lease guard is opt-in. Hivemind checks the holder, token and expiry in
+the same operation that records the claim. After release, a stale worker's
+next guarded write fails. Retrying the original request with the same key
+returns its receipt. See [agent calls and recovery](docs/setup-mcp.md#coordinate-a-handoff)
+for the MCP equivalent.
 
 ### Share a decision by subject on `main`
 
@@ -142,6 +125,9 @@ hivemind recall --scope project:billing --about deploy:billing --latest --histor
 | Read the newest active matches | `--latest` | Newest first |
 | Follow a decision from the start | `--timeline` | Oldest first, including history |
 | Review recent revisions | `--latest --history` | Newest first, including history |
+
+Recall prints the same compact cards with direct store access and with a
+running daemon. Use `--json` for the full structured result.
 
 The time window uses each assertion's original recording time. `--since`
 includes its lower bound and `--before` excludes its upper bound. Both accept
@@ -193,6 +179,10 @@ See the [server setup](docs/operations.md#starting-with-managed-credentials),
 
 ## Status and measurements
 
+On a warm store with 100,000 synthetic claims, the local daemon returned
+newest-first results in **0.324 ms at the median**, down from 2.460 ms.
+[See all seven time-ordered workloads and their limits](docs/performance.md#newest-and-oldest-claims).
+
 On `main`, an exact-subject lookup in a warm 100k-claim store took 5.12 µs
 at p95 in the engine. A client asking the local daemon for the same subject
 with the default card expansion took 0.140 ms at p95, down from 2.755 ms on
@@ -240,6 +230,44 @@ Honest gaps — none of these are presented as “fully production certified”:
 
 Threat model and secure defaults: [SECURITY.md](SECURITY.md). Operator runbook:
 [docs/operations.md](docs/operations.md).
+
+## How it works
+
+- **Storage.** A Rust log, in-memory indexes and a blob store keep full
+  evidence available behind compact claim cards.
+  [Architecture and decisions](docs/04-architecture-and-decisions.md)
+- **Retrieval.** Code-aware BM25 runs by default. Optional vectors support
+  hybrid search. Expand a result by ID to inspect provenance, citations
+  and trust. Check the current code before acting on a claim.
+- **Lifecycle.** Replace an old claim, retract a mistaken one or record when
+  it stopped applying. Set conditions on OS, dependency versions and other
+  context. [Memory model](docs/03-memory-model.md)
+- **Coordination.** Agents share a store through the local daemon or an
+  authenticated single-node server. Scopes organize claims. A durable change
+  feed, leases and structured handoffs help workers coordinate.
+
+## Documents
+
+| # | Document | Contents |
+|---|---|---|
+| 01 | [Problem and goals](docs/01-problem-and-goals.md) | Problem, goals, non-goals, provisional targets, definitions, evidence labels |
+| 02 | [Landscape](docs/02-landscape.md) | What exists, what it does and doesn't do, and what we take from it |
+| 03 | [Memory model](docs/03-memory-model.md) | Logical model, lifecycle operations, trust, scopes, retrieval contract, six worked coding-agent examples |
+| 04 | [Architecture and decisions](docs/04-architecture-and-decisions.md) | Decision record, engine design, durability contract, staged path to distribution, risks |
+| 05 | [Evaluation plan](docs/05-evaluation-plan.md) | Memory quality, system performance, and cost per successful task, measured together against fair baselines |
+| 06 | [Build plan](docs/06-build-plan.md) | Historical M0–M6 milestones, what each proved / didn't, open questions |
+| 07 | [Falsification experiments](docs/07-falsification-experiments.md) | Prioritized experiments that could overturn design bets early |
+| 08 | [Hippocampal design](docs/08-hippocampal-design.md) | Which ideas from hippocampal research become mechanisms, and how each is tested |
+| — | [MCP setup](docs/setup-mcp.md) | Build `hivemind` / `hivemindd`, configure Claude Code, Codex CLI, and Copilot CLI |
+| — | [Operations](docs/operations.md) | Run, backup, sync, health/metrics, auth env, release binaries, container |
+| — | [SECURITY.md](SECURITY.md) | Shared-service threat model: secrets, TLS proxy contract, tenants, tokens |
+| — | [hivebench scenarios](scenarios/README.md) | M2 seed scenarios for offline retrieval and controlled token ledger |
+| — | [hivebench ledger](docs/hivebench-ledger.md) | Controlled loop: measured vs estimated token categories |
+
+The [`research/`](research/) directory holds the sourced research reports these
+documents build on. Every external claim is labeled **[V]** verified, **[C]**
+claim, **[I]** independent, **[Inf]** inference, or **[?]** open, with links and
+the date checked (2026-11-10).
 
 ## Layout
 
