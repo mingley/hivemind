@@ -30,9 +30,14 @@ fn mcp_tools_list_names_in_deterministic_order() {
     assert_eq!(
         names,
         vec![
+            "brief",
             "changes_since",
             "feedback",
             "forget",
+            "lease_acquire",
+            "lease_release",
+            "lease_renew",
+            "lease_show",
             "promote",
             "recall",
             "remember",
@@ -62,6 +67,51 @@ fn mcp_tools_list_names_in_deterministic_order() {
             properties.contains_key(key),
             "missing watch parameter {key}"
         );
+    }
+}
+
+#[test]
+fn mcp_worker_tools_expose_filters_and_fences_without_actor_or_workspace_overrides() {
+    let brief = HiveMcp::brief_tool_attr();
+    let properties = brief.input_schema["properties"].as_object().unwrap();
+    for key in [
+        "query",
+        "scopes",
+        "kinds",
+        "ctx",
+        "limit",
+        "budget",
+        "min_offset",
+        "since_offset",
+        "store_id",
+    ] {
+        assert!(
+            properties.contains_key(key),
+            "missing brief parameter {key}"
+        );
+    }
+    let remember = HiveMcp::remember_tool_attr();
+    for key in ["lease", "lease_token"] {
+        assert!(remember.input_schema["properties"].get(key).is_some());
+    }
+    let acquire = HiveMcp::lease_acquire_tool_attr();
+    let renew = HiveMcp::lease_renew_tool_attr();
+    let release = HiveMcp::lease_release_tool_attr();
+    assert_eq!(acquire.input_schema["required"], json!(["work_item"]));
+    for tool in [&renew, &release] {
+        let required = tool.input_schema["required"].as_array().unwrap();
+        assert!(required.contains(&json!("work_item")) && required.contains(&json!("token")));
+    }
+    for tool in [
+        brief,
+        acquire,
+        renew,
+        release,
+        HiveMcp::lease_show_tool_attr(),
+    ] {
+        assert_eq!(tool.input_schema["additionalProperties"], false);
+        let properties = tool.input_schema["properties"].as_object().unwrap();
+        assert!(!properties.contains_key("actor") && !properties.contains_key("workspace"));
     }
 }
 

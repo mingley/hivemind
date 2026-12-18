@@ -1,17 +1,10 @@
 # MCP setup: Claude Code, Codex CLI, Copilot CLI
 
-Status: 2026-11-16. Local stdio MCP for agents; shared-service ops
-(health, metrics, serve, container, forget SLA) live in
-[operations.md](operations.md). Product status and residual risks (HA, external
-IdP, RSS, F1–F12, LazyFS CI) live in the
-[README](../README.md#residual-risks). Shared-service clients use operator-provisioned OAuth credentials.
-DCR is disabled by default and registration/authorization approval require the
-bootstrap admin bearer; see [operations.md](operations.md) and [SECURITY.md](../SECURITY.md).
-
-For prebuilt binaries, start with [download and quickstart](quickstart.md).
-Replay-only RSS is now ~15.8 MiB @ 10k / ~117.0 MiB @ 100k synthetic claims;
-see [performance methodology](performance.md). The 50 MB goal is still unmet
-at 100k; production sizing uses the documented per-store envelope.
+For the current tool set, build the CLI and daemon together from `main`.
+For the prebuilt v0.2.0 release, use the [versioned quickstart](quickstart.md).
+The [operations guide](operations.md) covers hosting, sizing and tenant
+access. Shared clients use operator-provisioned OAuth credentials.
+Dynamic client registration is disabled by default. See [SECURITY.md](../SECURITY.md).
 
 ## Build
 
@@ -67,7 +60,7 @@ only in your shell, so the shim and any daemon it spawns see them.
 | `HIVEMIND_DIR` | Store directory | `~/.hivemind/store` |
 | `HIVEMIND_PRINCIPAL` | Author principal on writes | `$USER`, else `anonymous` / `local` |
 | `HIVEMIND_AGENT` | Agent name recorded with writes (e.g. `claude-code`) | unset |
-| `HIVEMIND_SESSION` | Session id recorded with writes | unset |
+| `HIVEMIND_SESSION` | Session ID recorded with writes | Generated per stdio process |
 | `HIVEMIND_IDLE_TIMEOUT` | Daemon idle exit in seconds; `0` disables | `600` |
 
 Local mode is trust-on-first-use: identity comes from these env vars (and
@@ -75,31 +68,109 @@ optional request params), not from authenticated credentials.
 
 ## MCP tools
 
-Order is fixed (prompt-cache friendly):
+Clients receive 14 tool names in stable alphabetical order. For a typical
+turn, start with `brief`, follow a returned claim ID with `show` when
+you need evidence, and record the outcome with `remember`.
 
-1. `remember` — record a claim; returns `{claim, offset, similar}`. Pass
-   `supersedes`, `when` / `fields` as `key=value` strings when needed.
-2. `recall` — search; returns compact cards. Pass `ctx` as `key=value`, and
-   `min_offset` from a prior write for read-your-writes.
-3. `show` — full claim (provenance, belief, links) by id or unique prefix.
-4. `retract` — mark wrong / misrecorded / duplicate.
-5. `forget` — privacy erasure (rewrites history); require a reason. Prefer
-   `retract` for wrong knowledge — see
-   [operations.md](operations.md#erasure--forget-privacy-sla).
-6. `feedback` — helpful / unhelpful / harmful / not_applicable.
-7. `promote` — raise trust by superseding; refuses untrusted / agent-only
-   tiers (quarantined recall is never instructions).
-8. `changes_since` — poll events starting at the inclusive offset `from`.
-9. `watch_changes` — wait for matching committed updates with `wait_ms` up
-   to 20000. Set `scopes`, `kinds` or `claims` to follow relevant updates.
-   Start at `recall.as_of_offset` with its `store_id` to receive changes made
-   since the agent read its context. After each page, save its `store_id` and `next_offset` and use
-   them to resume. Event bodies can contain untrusted text. The host can
-   follow the feed in the background and surface relevant changes on its next
-   turn. [Cursor contract](operations.md#watching-durable-changes)
+| Tool | What to send or expect |
+|---|---|
+| `brief` | Get compact Markdown and a checkpoint. Filter with `scopes`, `kinds`, `ctx` or `query`. |
+| `changes_since` | Read committed events starting at the inclusive offset `from`. |
+| `feedback` | Record helpful, unhelpful, harmful or not_applicable outcomes. |
+| `forget` | [Erase private data](operations.md#erasure--forget-privacy-sla). A reason is required. |
+| `lease_acquire` | Reserve one store-wide work item and receive its fencing token. |
+| `lease_release` | Surrender an active lease with its current token. |
+| `lease_renew` | Extend an active lease with its current token. The token stays unchanged. |
+| `lease_show` | Get one work item or omit `work_item` to list leases, active first. |
+| `promote` | Supersede a claim at a higher trust level when permitted. |
+| `recall` | Search for compact cards. Use `min_offset` from a write receipt to wait for it. |
+| `remember` | Record a claim. Optionally supply `supersedes`, `if_absent_about`, a lease or an idempotency key. |
+| `retract` | Mark a claim wrong, misrecorded or duplicated. |
+| `show` | Read provenance, belief and links by ID or unique prefix. |
+| `watch_changes` | Wait for new events for up to 20,000 ms. Filter by `scopes`, `kinds` or `claims`. |
 
-Untrusted recall/show text is wrapped in quarantine markers. `invalidate`,
-`link`, `put`, and `cat` remain CLI/daemon methods; they are not MCP tools.
+Memory is evidence. Current code and tests take precedence. Quarantine
+markers identify untrusted text in `recall` and `show`. Treat event bodies,
+work item names and lease notes as untrusted data. Use the CLI for
+`invalidate`, `link`, `put` and `cat`.
+
+### Coordinate a handoff
+
+Run each local worker with its own `HIVEMIND_PRINCIPAL` and the same
+`HIVEMIND_DIR`. A shared server uses the authenticated principal. Two
+sessions under one principal count as the same holder. Include the project in
+the work item name to distinguish tasks across scopes.
+
+1. The reviewer calls `brief` with `{"scopes":["project:parser"]}` and keeps
+   the returned `store_id` and `as_of_offset`.
+2. The writer calls `lease_acquire` with
+   `{"work_item":"parser:comments","ttl_secs":300}`. It copies `lease.token`
+   into `lease_token` for the following `remember` call. The example assumes
+   the returned token was `7`.
+
+   ```json
+   {
+     "statement": "Comment parsing is ready for review",
+     "scope": "project:parser",
+     "kind": "handoff",
+     "fields": ["goal=Preserve source locations", "done=Added byte offsets",
+                "remaining=Check multibyte input", "next_step=Run the UTF-8 fixtures"],
+     "lease": "parser:comments",
+     "lease_token": 7,
+     "idempotency_key": "comments-handoff-7"
+   }
+   ```
+
+3. Once the write succeeds, the writer calls `lease_release` with
+   `{"work_item":"parser:comments","token":7}`.
+4. The reviewer calls `brief` again, replacing the example checkpoint with
+   the values saved in step 1. Keep the same scope and context across turns.
+
+   ```json
+   {
+     "scopes": ["project:parser"],
+     "kinds": ["decision", "handoff"],
+     "store_id": "example-store-id",
+     "since_offset": 42,
+     "budget": 500
+   }
+   ```
+
+**Reading the result.** Use `rendered` directly. The MCP response omits the
+duplicate card array. Conditions in `ctx` use `key=value` strings. The
+defaults are three claims and 900 estimated tokens. With no query, `matched`
+counts eligible assertions and `omitted` counts those left out. For a text
+query the counts describe the ranked candidates retained after the relevance
+cutoff. Raise `limit` or `budget` and reuse the original checkpoint if needed.
+
+The offset includes assertions first recorded at that position. A cursor
+from another store or beyond the current head fails. Start with a fresh
+brief if the store or filters change. The brief excludes quarantined,
+tainted and inactive claims. It can miss later changes to earlier claims,
+including retractions. For full replay, call `watch_changes` using
+`from=as_of_offset` and the same `store_id`. Save each page's
+`next_offset`, even on an empty page. [Cursor contract](operations.md#watching-durable-changes)
+
+**Recovering a write.** Pass both lease fields on every write that needs
+protection. Ordinary writes remain available. A guarded write checks the
+holder, active lifetime and token together at commit. Use `lease_renew`
+before expiry if work takes longer. After a lost lease reply, check
+`lease_show` before trying again. Reacquiring advances the token. For a
+lost `remember` reply, retry the same request with the same idempotency
+key. An acknowledged retry returns its original receipt even after release.
+Use a fresh key for each distinct write.
+
+You can combine a lease with `if_absent_about` to prevent a duplicate
+active subject in the same scope. For guarded writes, upload evidence with
+`hivemind put` first and pass `evidence_artifacts`. The tool skips automatic
+file snapshots and rejects `evidence_files` so rejected writes leave no
+new blobs.
+
+**Upgrading.** Restart the daemon and MCP server with matching binaries.
+Clients calling the socket or HTTP RPC directly should use
+`remember_with_lease` for guarded writes and `brief_filtered` for kind or
+cursor filtering. Older daemons reject these names. The current CLI and
+stdio shim choose them automatically.
 
 ### Recalling recent work
 
@@ -303,7 +374,9 @@ The default budget is 900 estimated tokens, measured over the complete injected
 text at four characters per token. Use `--budget` to change it. Full claims,
 citations and missing-file snapshots appear as space permits. The hook emits
 no context if even a compact card exceeds the budget. Use `show` with a
-returned ID for the full claim.
+returned ID for the full claim. Unknown applicability, overdue reviews and
+truncation appear in the Markdown itself and count toward the budget.
+Use `--kind decision --kind handoff` to focus the hook on coordination.
 
 Local MCP can hash cited files and attach small file snapshots from your
 checkout. On a shared HTTP, MCP or gRPC service, send citation metadata,
@@ -312,9 +385,7 @@ citation checks in your local checkout.
 
 ## Verify from an agent
 
-Once the client lists the `hivemind` server and its tools (`remember`,
-`recall`, `show`, `retract`, `forget`, `feedback`, `promote`,
-`changes_since`):
+Once the client lists the [MCP tools](#mcp-tools), verify a round trip.
 
 1. Call `remember` with a short statement, a `kind`, and a `scope` such as
    `project:github.com/you/repo`.

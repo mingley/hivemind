@@ -1,6 +1,7 @@
 //! Daemon integration: two clients, remember/recall/show/changes_since, lock exclusivity.
 //! Also asserts HiveMcp tool declaration order via generated `*_tool_attr` helpers.
 
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
@@ -10,7 +11,7 @@ use hivemind::client::Client;
 use hivemind::mcp::HiveMcp;
 use hivemind::protocol;
 use hivemind_engine::{Durability, Error, Options, Store};
-use serde_json::json;
+use serde_json::{Value, json};
 
 /// Force both package binaries to be built for this integration test target.
 fn ensure_bins_built() -> (&'static str, &'static str) {
@@ -89,6 +90,11 @@ fn hive_mcp_tool_names_in_declaration_order() {
         HiveMcp::promote_tool_attr(),
         HiveMcp::changes_since_tool_attr(),
         HiveMcp::watch_changes_tool_attr(),
+        HiveMcp::brief_tool_attr(),
+        HiveMcp::lease_acquire_tool_attr(),
+        HiveMcp::lease_renew_tool_attr(),
+        HiveMcp::lease_release_tool_attr(),
+        HiveMcp::lease_show_tool_attr(),
     ];
     let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
     assert_eq!(
@@ -103,6 +109,11 @@ fn hive_mcp_tool_names_in_declaration_order() {
             "promote",
             "changes_since",
             "watch_changes",
+            "brief",
+            "lease_acquire",
+            "lease_renew",
+            "lease_release",
+            "lease_show",
         ]
     );
 }
@@ -254,7 +265,6 @@ fn polling_resumes_after_an_append_and_reconnect() {
 
 #[test]
 fn partial_and_pipelined_frames_preserve_connection_order() {
-    use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixStream;
 
     let tmp = tempfile::tempdir().unwrap();
@@ -319,11 +329,211 @@ fn shutdown_rpc_stops_daemon_and_cleans_socket() {
     );
 }
 
+struct McpWorker {
+    child: Child,
+    stdout: BufReader<std::process::ChildStdout>,
+    id: u64,
+}
+
+impl McpWorker {
+    fn spawn(dir: &Path, principal: &str, session: &str) -> Self {
+        let (_, cli_bin) = ensure_bins_built();
+        let mut child = Command::new(cli_bin)
+            .args(["mcp", "--dir"])
+            .arg(dir)
+            .env("TOKIO_WORKER_THREADS", "2")
+            .env("HIVEMIND_AGENT", "copilot-cli")
+            .env("HIVEMIND_PRINCIPAL", principal)
+            .env("HIVEMIND_SESSION", session)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn hivemind mcp");
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut worker = Self {
+            child,
+            stdout,
+            id: 1,
+        };
+        worker.send(json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "test", "version": "0.1" }
+            }
+        }));
+        let init = worker.recv();
+        assert!(init["result"]["serverInfo"]["name"].is_string(), "{init}");
+        worker.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+        worker
+    }
+
+    fn send(&mut self, request: Value) {
+        let input = self.child.stdin.as_mut().unwrap();
+        writeln!(input, "{request}").unwrap();
+        input.flush().unwrap();
+    }
+
+    fn recv(&mut self) -> Value {
+        let mut line = String::new();
+        self.stdout.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).expect("valid json-rpc response")
+    }
+
+    fn submit(&mut self, name: &str, arguments: Value) {
+        self.id += 1;
+        self.send(json!({
+            "jsonrpc":"2.0", "id":self.id, "method":"tools/call",
+            "params":{"name":name, "arguments":arguments}
+        }));
+    }
+
+    fn call(&mut self, name: &str, arguments: Value) -> Value {
+        self.submit(name, arguments);
+        let response = self.recv();
+        assert_eq!(response["id"], self.id, "{response}");
+        mcp_value(&response)
+    }
+
+    fn expect_error(&mut self, name: &str, arguments: Value, reason: &str) {
+        self.submit(name, arguments);
+        let response = self.recv();
+        assert_eq!(response["id"], self.id, "{response}");
+        let message = response["error"]["message"].as_str().unwrap_or_default();
+        assert!(message.contains(reason), "{response}");
+    }
+}
+
+impl Drop for McpWorker {
+    fn drop(&mut self) {
+        drop(self.child.stdin.take());
+        let _ = self.child.wait();
+    }
+}
+
+fn mcp_value(response: &Value) -> Value {
+    assert_ne!(response["result"]["isError"], true, "{response}");
+    let text = response["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("expected successful tool result: {response}"));
+    serde_json::from_str(text).unwrap()
+}
+
+#[test]
+fn mcp_stdio_workers_hand_off_a_fenced_write() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let _daemon = DaemonGuard::spawn(dir, 30);
+    let mut alice = McpWorker::spawn(dir, "alice", "worker-a");
+    let mut bob = McpWorker::spawn(dir, "bob", "worker-b");
+    let item = "acme/api:release";
+    let acquire = json!({"work_item": item, "ttl_secs": 120, "note": "Checking fixtures"});
+    let first = alice.call("lease_acquire", acquire.clone());
+    let token = first["lease"]["token"].as_u64().unwrap();
+    assert_eq!(first["lease"]["holder"], "alice");
+    assert_eq!(first["lease"]["active"], true);
+    assert_eq!(first["lease"]["note"], "Checking fixtures");
+    bob.expect_error("lease_acquire", acquire.clone(), "held by alice");
+    assert_eq!(
+        bob.call("lease_show", json!({"work_item":item})),
+        first["lease"]
+    );
+    let renew = alice.call(
+        "lease_renew",
+        json!({"work_item":item, "token":token, "ttl_secs":300}),
+    );
+    assert_eq!(renew["lease"]["token"], token);
+    assert_eq!(bob.call("lease_show", json!({})), json!([renew["lease"]]));
+
+    let mut write = json!({
+        "scope":"project:acme/api", "statement":"Release fixtures passed", "kind":"handoff",
+        "fields":["goal=Verify release", "done=Fixtures", "remaining=Review", "next_step=Check logs"],
+        "lease":item, "lease_token":token
+    });
+    bob.expect_error("remember", write.clone(), "held by alice");
+    let mut incomplete = write.clone();
+    incomplete["lease_token"] = Value::Null;
+    alice.expect_error("remember", incomplete, "both lease and lease_token");
+    let released = alice.call("lease_release", json!({"work_item":item, "token":token}));
+    assert_eq!(released["lease"]["released"], true);
+    let second = bob.call("lease_acquire", acquire);
+    assert_eq!(second["lease"]["holder"], "bob");
+    assert!(second["lease"]["token"].as_u64().unwrap() > token);
+    // The new holder still needs the new token, and a failed write leaves no event.
+    bob.expect_error("remember", write.clone(), "stale fencing token");
+    write["lease_token"] = second["lease"]["token"].clone();
+    let receipt = bob.call("remember", write);
+    assert_eq!(receipt["offset"], second["offset"].as_u64().unwrap() + 1);
+    let detail = alice.call("show", json!({"id":receipt["claim"]}));
+    assert_eq!(detail["author"]["principal"], "bob");
+    assert_eq!(detail["author"]["session"], "worker-b");
+    assert_eq!(detail["tainted"], false);
+}
+
+#[test]
+fn mcp_stdio_brief_resumes_without_repeating_or_exposing_other_claims() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let _daemon = DaemonGuard::spawn(dir, 30);
+    let mut worker = McpWorker::spawn(dir, "alice", "brief-worker");
+    let scope = "project:acme/api";
+    let write = |statement: &str| json!({"scope":scope, "kind":"decision", "statement":statement});
+    worker.call("remember", write("Run the smoke tests"));
+    let mut filter = json!({
+        "scopes":[scope], "kinds":["decision"], "ctx":["os=linux"], "limit":1, "budget":180
+    });
+    let initial = worker.call("brief", filter.clone());
+    assert!(
+        initial["rendered"]
+            .as_str()
+            .unwrap()
+            .contains("Run the smoke tests")
+    );
+    assert!(initial.get("cards").is_none());
+    assert!(initial["store_id"].is_string());
+    let cursor = initial["as_of_offset"].as_u64().unwrap();
+
+    let mut linux = write("Use the system linker");
+    linux["when"] = json!(["os=linux"]);
+    // A read waiting for an offset must allow the same stdio session to write it.
+    worker.submit("brief", json!({"min_offset":cursor, "scopes":[scope]}));
+    worker.submit("remember", linux);
+    let mut replies = [worker.recv(), worker.recv()];
+    replies.sort_by_key(|response| response["id"].as_u64().unwrap());
+    assert_eq!(mcp_value(&replies[0])["as_of_offset"], cursor + 1);
+    let receipt = mcp_value(&replies[1]);
+    assert_eq!(receipt["offset"], cursor);
+    for (key, value) in [
+        ("scope", json!("project:acme/web")),
+        ("kind", json!("fact")),
+        ("when", json!(["os=macos"])),
+        ("origin", json!("external")),
+    ] {
+        let mut other = write(&format!("Excluded by {key}"));
+        other[key] = value;
+        worker.call("remember", other);
+    }
+    filter["since_offset"] = json!(cursor);
+    filter["store_id"] = initial["store_id"].clone();
+    filter["min_offset"] = receipt["offset"].clone();
+    let delta = worker.call("brief", filter.clone());
+    let rendered = delta["rendered"].as_str().unwrap();
+    assert!(rendered.contains("Use the system linker"), "{delta}");
+    assert!(!rendered.contains("Excluded") && !rendered.contains("smoke tests"));
+    assert_eq!(delta["matched"], 1);
+    assert_eq!(delta["omitted"], 0);
+    assert!(delta["estimated_tokens"].as_u64().unwrap() <= 180);
+    filter["since_offset"] = delta["as_of_offset"].clone();
+    assert_eq!(worker.call("brief", filter)["matched"], 0);
+    let later = worker.call("remember", write("Review the build profile"));
+    let detail = worker.call("show", json!({"id":later["claim"]}));
+    assert_eq!(detail["tainted"], false);
+}
+
 #[test]
 fn mcp_stdio_reconnects_after_daemon_restart_and_isolates_actors() {
-    use std::io::{BufRead, BufReader, Write};
-
-    let (_daemon_bin, cli_bin) = ensure_bins_built();
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
 
@@ -332,78 +542,19 @@ fn mcp_stdio_reconnects_after_daemon_restart_and_isolates_actors() {
     std::fs::create_dir_all(&run_dir).unwrap();
     std::fs::write(protocol::socket_path(dir), b"stale").unwrap();
 
-    let mut mcp = Command::new(cli_bin)
-        .args(["mcp", "--dir"])
-        .arg(dir)
-        .env("HIVEMIND_AGENT", "copilot-cli")
-        .env("HIVEMIND_PRINCIPAL", "alice")
-        .env("HIVEMIND_SESSION", "sess-mcp-1")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn hivemind mcp");
-    let mut stdin = mcp.stdin.take().unwrap();
-    let mut stdout = BufReader::new(mcp.stdout.take().unwrap());
-
-    let send = |stdin: &mut std::process::ChildStdin, msg: serde_json::Value| {
-        let mut s = serde_json::to_string(&msg).unwrap();
-        s.push('\n');
-        stdin.write_all(s.as_bytes()).unwrap();
-        stdin.flush().unwrap();
-    };
-    let recv = |stdout: &mut BufReader<std::process::ChildStdout>| -> serde_json::Value {
-        let mut line = String::new();
-        stdout.read_line(&mut line).unwrap();
-        serde_json::from_str(&line).expect("valid json-rpc response")
-    };
-
-    // MCP initialize handshake.
-    send(
-        &mut stdin,
-        json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": "2025-03-26",
-                "capabilities": {},
-                "clientInfo": { "name": "test", "version": "0.1" }
-            }
-        }),
-    );
-    let init = recv(&mut stdout);
-    assert!(init["result"]["serverInfo"]["name"].is_string(), "{init}");
-    send(
-        &mut stdin,
-        json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
-    );
-
+    let mut mcp = McpWorker::spawn(dir, "alice", "sess-mcp-1");
     // 1. Write a claim with citation + quote via MCP.
-    send(
-        &mut stdin,
+    let rem_val = mcp.call(
+        "remember",
         json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/call",
-            "params": {
-                "name": "remember",
-                "arguments": {
-                    "statement": "MCP reconnects seamlessly across daemon restarts",
-                    "kind": "fact",
-                    "scope": "project:acme/mcp",
-                    "if_absent_about": "component:daemon",
-                    "cites": ["src/mcp.rs:1-10"],
-                    "quotes": ["daemon closed the connection"]
-                }
-            }
+            "statement": "MCP reconnects seamlessly across daemon restarts",
+            "kind": "fact",
+            "scope": "project:acme/mcp",
+            "if_absent_about": "component:daemon",
+            "cites": ["src/mcp.rs:1-10"],
+            "quotes": ["daemon closed the connection"]
         }),
     );
-    let rem_resp = recv(&mut stdout);
-    let rem_text = rem_resp["result"]["content"][0]["text"]
-        .as_str()
-        .expect("remember json text");
-    let rem_val: serde_json::Value = serde_json::from_str(rem_text).unwrap();
     let claim_id = rem_val["claim"].as_str().unwrap().to_owned();
     let offset = rem_val["offset"].as_u64().unwrap();
 
@@ -417,26 +568,14 @@ fn mcp_stdio_reconnects_after_daemon_restart_and_isolates_actors() {
     }
 
     // 3. Call recall via the SAME MCP session — must auto-respawn daemon & succeed!
-    send(
-        &mut stdin,
+    let rec_val = mcp.call(
+        "recall",
         json!({
-            "jsonrpc": "2.0",
-            "id": 3,
-            "method": "tools/call",
-            "params": {
-                "name": "recall",
-                "arguments": {
-                    "query": "reconnects seamlessly",
-                    "latest": true,
-                    "min_offset": offset
-                }
-            }
+            "query": "reconnects seamlessly",
+            "latest": true,
+            "min_offset": offset
         }),
     );
-    let rec_resp = recv(&mut stdout);
-    assert_ne!(rec_resp["result"]["isError"], true, "{rec_resp}");
-    let rec_text = rec_resp["result"]["content"][0]["text"].as_str().unwrap();
-    let rec_val: serde_json::Value = serde_json::from_str(rec_text).unwrap();
     assert_eq!(rec_val["ranking"], "recorded-at-desc");
     assert!(
         rec_val["cards"]
@@ -448,21 +587,7 @@ fn mcp_stdio_reconnects_after_daemon_restart_and_isolates_actors() {
     );
 
     // 4. Verify actor principal/agent/session were forwarded (not daemon's env).
-    send(
-        &mut stdin,
-        json!({
-            "jsonrpc": "2.0",
-            "id": 4,
-            "method": "tools/call",
-            "params": {
-                "name": "show",
-                "arguments": { "id": claim_id }
-            }
-        }),
-    );
-    let show_resp = recv(&mut stdout);
-    let show_val: serde_json::Value =
-        serde_json::from_str(show_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let show_val = mcp.call("show", json!({"id": claim_id}));
     assert_eq!(show_val["author"]["principal"], "alice");
     assert_eq!(show_val["author"]["agent"], "copilot-cli");
     assert_eq!(show_val["author"]["session"], "sess-mcp-1");
@@ -471,47 +596,33 @@ fn mcp_stdio_reconnects_after_daemon_restart_and_isolates_actors() {
 
     // The reader and writer share a single MCP stdio session. A pending
     // watch needs a separate daemon socket so the writer can wake it.
-    let tool = |id: u64, name: &str, arguments: serde_json::Value| json!({"jsonrpc":"2.0", "id":id, "method":"tools/call", "params":{"name":name, "arguments":arguments}});
-    let value = |response: &serde_json::Value| -> serde_json::Value {
-        let text = response["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap_or_else(|| panic!("expected successful tool result: {response}"));
-        serde_json::from_str(text).unwrap()
-    };
     let mut probe = Client::connect(dir).unwrap();
     let cursor = probe.hello.next_offset;
     let store_id = probe.hello.store_id.clone();
-    send(
-        &mut stdin,
-        tool(
-            5,
-            "watch_changes",
-            json!({
-                "from":cursor, "store_id":store_id, "wait_ms":5000, "limit":1, "scopes":["project:acme/mcp"],
-                "kinds":["fact"]
-            }),
-        ),
+
+    mcp.submit(
+        "watch_changes",
+        json!({
+            "from":cursor, "store_id":store_id, "wait_ms":5000, "limit":1,
+            "scopes":["project:acme/mcp"], "kinds":["fact"]
+        }),
     );
     thread::sleep(Duration::from_millis(75));
-    send(
-        &mut stdin,
-        tool(
-            6,
-            "remember",
-            json!({
-                "statement":"External status report", "scope":"project:acme/mcp", "origin":"external"
-            }),
-        ),
+    mcp.submit(
+        "remember",
+        json!({
+            "statement":"External status report", "scope":"project:acme/mcp", "origin":"external"
+        }),
     );
-    let mut replies = [recv(&mut stdout), recv(&mut stdout)];
+    let mut replies = [mcp.recv(), mcp.recv()];
     replies.sort_by_key(|response| response["id"].as_u64().unwrap());
-    let page = value(&replies[0]);
+    let page = mcp_value(&replies[0]);
     assert_eq!(page["events"].as_array().unwrap().len(), 1, "{page}");
     assert_eq!(page["store_id"], store_id);
     assert_eq!(page["events"][0]["offset"], cursor);
     assert_eq!(
         page["events"][0]["event"]["body"]["claim"],
-        value(&replies[1])["claim"]
+        mcp_value(&replies[1])["claim"]
     );
     assert_eq!(page["next_offset"], cursor + 1);
     assert_eq!(page["head_offset"], cursor + 1);
@@ -522,17 +633,12 @@ fn mcp_stdio_reconnects_after_daemon_restart_and_isolates_actors() {
             .contains("untrusted")
     );
 
-    send(
-        &mut stdin,
-        tool(
-            7,
-            "remember",
-            json!({
-                "statement":"Observation after consuming the status report", "scope":"project:acme/mcp"
-            }),
-        ),
+    let recorded = mcp.call(
+        "remember",
+        json!({
+            "statement":"Observation after consuming the status report", "scope":"project:acme/mcp"
+        }),
     );
-    let recorded = value(&recv(&mut stdout));
     let detail = probe.call("show", json!({"id":recorded["claim"]})).unwrap();
     assert_eq!(detail["tainted"], true);
     assert_eq!(detail["author"]["session"], "sess-mcp-1");
@@ -544,25 +650,17 @@ fn mcp_stdio_reconnects_after_daemon_restart_and_isolates_actors() {
     while protocol::socket_path(dir).exists() && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(25));
     }
-    send(
-        &mut stdin,
-        tool(
-            8,
-            "watch_changes",
-            json!({
-                "from":page["next_offset"], "store_id":store_id, "wait_ms":0, "claims":[recorded["claim"]]
-            }),
-        ),
-    );
-    let resumed = value(&recv(&mut stdout));
+
+    let resumed = mcp.call("watch_changes", json!({
+        "from":page["next_offset"], "store_id":store_id, "wait_ms":0, "claims":[recorded["claim"]]
+    }));
     assert_eq!(
         resumed["events"][0]["event"]["body"]["claim"],
         recorded["claim"]
     );
 
     // Clean up both the MCP shim and the respawned daemon.
-    drop(stdin);
-    let _ = mcp.wait();
+    drop(mcp);
     if let Ok(mut c) = Client::connect(dir) {
         let _ = c.call("shutdown", json!({}));
     }

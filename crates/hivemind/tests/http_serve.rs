@@ -1420,6 +1420,42 @@ async fn mcp_uses_request_identity_and_binds_sessions() {
     );
     assert!(page["store_id"].is_string());
 
+    // Exercise the same lease, guarded write and incremental brief as stdio.
+    let tool = async |id: u64, name: &str, arguments: serde_json::Value| {
+        let msg = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{ "name":name, "arguments":arguments }});
+        let response = call("bootstrap-token", &msg).send().await.unwrap();
+        let reply = mcp_result(&response.text().await.unwrap());
+        assert_ne!(reply["result"]["isError"], true, "{reply}");
+        serde_json::from_str::<serde_json::Value>(
+            reply["result"]["content"][0]["text"].as_str().unwrap(),
+        )
+        .unwrap()
+    };
+    let item = "demo:parser";
+    let lease = tool(6, "lease_acquire", json!({"work_item":item})).await;
+    assert_eq!(lease["lease"]["holder"], "bootstrap");
+    let decision = tool(
+        7,
+        "remember",
+        json!({
+            "statement":"Keep parser offsets", "scope":"project:demo", "kind":"decision",
+            "lease": item, "lease_token":lease["lease"]["token"]
+        }),
+    )
+    .await;
+    let brief = tool(8, "brief", json!({
+        "scopes":["project:demo"], "kinds":["decision"],
+        "store_id":page["store_id"], "since_offset":page["next_offset"], "min_offset":decision["offset"]
+    })).await;
+    assert_eq!(brief["matched"], 1);
+    assert!(
+        brief["rendered"]
+            .as_str()
+            .unwrap()
+            .contains("Keep parser offsets")
+    );
+    assert!(brief.get("cards").is_none());
+
     req["id"] = 3.into();
     req["params"]["arguments"]["evidence_files"] = json!(["build-notes.md"]);
     let rejected = client
