@@ -146,9 +146,17 @@ impl Client {
                 code: "error".into(),
                 message: "unknown error".into(),
             });
+            let message = if req.method != method && err.message.starts_with("unknown method") {
+                format!(
+                    "{}. Restart hivemindd with the same build as the client",
+                    err.message
+                )
+            } else {
+                err.message
+            };
             Err(CallError::Rpc {
                 code: err.code,
-                message: err.message,
+                message,
             })
         }
     }

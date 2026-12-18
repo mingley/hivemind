@@ -5,6 +5,7 @@ use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 use hivemind::client::Client;
+use serde_json::Value;
 
 fn invoke(dir: &Path, args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_hivemind"))
@@ -123,4 +124,114 @@ fn recall_preserves_text_and_json_with_a_running_daemon() {
     assert_eq!(json["cards"][1]["payload"]["fix"], "update");
     assert!(json["cards"][1].get("flags").is_none());
     assert!(daemon.0.try_wait().unwrap().is_none());
+}
+
+#[test]
+fn a_worker_can_retry_after_release_and_brief_only_new_decisions() {
+    for use_daemon in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let _daemon = use_daemon.then(|| spawn(dir));
+        let read = |args: &[&str]| -> Value {
+            serde_json::from_str(&run(dir, &[&["--json"][..], args].concat())).unwrap()
+        };
+        let fails = |args: &[&str], why: &str| {
+            let out = invoke(dir, args);
+            assert!(!out.status.success(), "{args:?} unexpectedly succeeded");
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains(why),
+                "{args:?}: {out:?}"
+            );
+        };
+
+        run(
+            dir,
+            &[
+                "remember",
+                "Earlier decision",
+                "--kind",
+                "decision",
+                "--scope",
+                "project:demo",
+            ],
+        );
+        let lease = read(&["lease", "acquire", "demo:parser"]);
+        let token = lease["lease"]["token"].as_u64().unwrap().to_string();
+        let before = read(&["brief", "--scope", "project:demo"]);
+        let id = before["store_id"].as_str().unwrap();
+        let from = before["as_of_offset"].as_u64().unwrap().to_string();
+        let guarded = [
+            "remember",
+            "Scan comments before parsing",
+            "--kind",
+            "decision",
+            "--scope",
+            "project:demo",
+            "--lease",
+            "demo:parser",
+        ];
+        let leased = [&guarded[..], &["--lease-token", &token]].concat();
+        let write = [
+            &leased[..],
+            &[
+                "--if-absent-about",
+                "parser:comments",
+                "--idempotency-key",
+                "decision-1",
+            ],
+        ]
+        .concat();
+        let receipt = read(&write);
+        assert_eq!(receipt["offset"], before["as_of_offset"]);
+        run(dir, &["lease", "release", "demo:parser", &token]);
+        let retry = read(&write);
+        assert_eq!(retry["replayed"], true);
+        assert_eq!(retry["claim"], receipt["claim"]);
+        fails(&leased, "released");
+        fails(&guarded, "--lease-token");
+        run(dir, &["remember", "New fact", "--scope", "project:demo"]);
+        run(
+            dir,
+            &[
+                "remember",
+                "New external decision",
+                "--scope",
+                "project:demo",
+                "--kind",
+                "decision",
+                "--origin",
+                "external",
+            ],
+        );
+        let summary = ["brief", "--scope", "project:demo", "--kind", "decision"];
+        let delta = [&summary[..], &["--store-id", id, "--since-offset", &from]].concat();
+        let brief = read(&delta);
+        assert_eq!(brief["matched"], 1);
+        assert_eq!(brief["cards"][0]["id"], receipt["claim"]);
+        assert_eq!(brief["as_of_offset"], 6);
+        let head = brief["as_of_offset"].to_string();
+        // A non-matching prompt triggers the small-project fallback, which
+        // must respect the exact same cursor and kind filters.
+        let fallback = [
+            &summary[..],
+            &["--store-id", id, "--since-offset", &head, "zzzzzz"],
+        ]
+        .concat();
+        assert_eq!(read(&fallback)["rendered"], "");
+        fails(
+            &["brief", "--store-id", id, "--since-offset", "100"],
+            "ahead",
+        );
+        fails(
+            &[
+                "brief",
+                "--store-id",
+                "different-store",
+                "--since-offset",
+                "0",
+            ],
+            "different store",
+        );
+        fails(&["brief", "--store-id", id], "--since-offset");
+    }
 }

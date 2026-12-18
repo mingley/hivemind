@@ -429,3 +429,72 @@ fn session_tainted_write_promote_is_refused() {
         "{err:#}"
     );
 }
+
+#[tokio::test]
+async fn guarded_rpc_validates_pairs_and_uses_the_shared_principal() {
+    use hivemind::protocol::{BRIEF_FILTERED, REMEMBER_WITH_LEASE};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let svc = Service::shared(Store::open(tmp.path(), Options::default()).unwrap());
+    let call = |method: &str, params, principal: &str| {
+        svc.dispatch_with_principal(method, params, Some(principal))
+    };
+    let base = json!({"statement": "Preserve parser offsets", "scope": "project:demo"});
+    assert!(call(REMEMBER_WITH_LEASE, base.clone(), "worker").is_err());
+    for (field, value) in [("lease", json!("demo:parser")), ("lease_token", json!(1))] {
+        let mut partial = base.clone();
+        partial[field] = value;
+        assert!(call("remember", partial, "worker").is_err());
+    }
+    assert_eq!(svc.hello().next_offset, 0);
+    let granted = call(
+        "lease_acquire",
+        json!({"work_item": "demo:parser"}),
+        "worker",
+    )
+    .unwrap();
+    let mut write = base;
+    write["lease"] = json!("demo:parser");
+    write["lease_token"] = granted["lease"]["token"].clone();
+    assert!(call(REMEMBER_WITH_LEASE, write.clone(), "teammate").is_err());
+    let receipt = call(REMEMBER_WITH_LEASE, write, "worker").unwrap();
+    assert_eq!(receipt["offset"], 1);
+
+    for invalid in [
+        json!({"workspace": "."}),
+        json!({"since_offset": 0}),
+        json!({"store_id": svc.hello().store_id}),
+    ] {
+        assert!(call(BRIEF_FILTERED, invalid, "teammate").is_err());
+    }
+    let brief = svc.dispatch_async_with_principal(
+        BRIEF_FILTERED,
+        json!({"store_id": svc.hello().store_id, "since_offset": 1, "min_offset": receipt["offset"]}),
+        Some("teammate")
+    ).await.unwrap();
+    assert_eq!(brief["cards"][0]["id"], receipt["claim"]);
+    assert_eq!(brief["as_of_offset"], 2);
+}
+
+#[test]
+fn brief_counts_all_new_claims_even_beyond_the_ranked_pool() {
+    let (_dir, svc) = open_service();
+    for n in 0..12 {
+        svc.dispatch(
+            "remember",
+            json!({"scope": "global", "statement": format!("Consider option {n}")}),
+        )
+        .unwrap();
+    }
+    let brief = svc
+        .dispatch(
+            "brief",
+            json!({
+                "limit": 1, "store_id": svc.hello().store_id, "since_offset": 2
+            }),
+        )
+        .unwrap();
+    assert_eq!(brief["matched"], 10);
+    assert_eq!(brief["omitted"], 9);
+    assert_eq!(brief["cards"].as_array().unwrap().len(), 1);
+}

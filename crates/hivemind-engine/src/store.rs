@@ -1343,6 +1343,29 @@ impl Store {
     /// Quarantined/untrusted claims (`origin = external`) and weak distractor overlaps
     /// are strictly excluded.
     pub fn brief(&self, req: &recall::BriefRequest) -> recall::Brief {
+        self.brief_inner(req, None)
+    }
+
+    /// Brief active claims first recorded at or after an earlier briefing's
+    /// exclusive head. This is a ranked snapshot, not a lifecycle event feed.
+    pub fn brief_since(
+        &self,
+        req: &recall::BriefRequest,
+        store_id: &str,
+        since_offset: u64,
+    ) -> Result<recall::Brief> {
+        if store_id != self.manifest.store_id {
+            return Err(Error::Invalid(
+                "brief cursor belongs to a different store".into(),
+            ));
+        }
+        if since_offset > self.next_offset() {
+            return Err(Error::Invalid("brief cursor is ahead of the store".into()));
+        }
+        Ok(self.brief_inner(req, Some(since_offset)))
+    }
+
+    fn brief_inner(&self, req: &recall::BriefRequest, since_offset: Option<u64>) -> recall::Brief {
         let limit = req.limit.unwrap_or(recall::DEFAULT_BRIEF_LIMIT);
         let budget = req
             .budget_tokens
@@ -1350,6 +1373,8 @@ impl Store {
         let mut query = Query {
             text: req.text.clone(),
             scopes: req.scopes.clone(),
+            kinds: req.kinds.clone(),
+            since_offset,
             context: req.context.clone(),
             limit: Some(limit.saturating_mul(4).max(8)),
             // Apply the budget once to the actual Markdown, including its heading.
@@ -1379,7 +1404,13 @@ impl Store {
             }
         }
 
-        let matched = base.cards.len();
+        // A blank query has no relative score cutoff. Count every eligible
+        // claim even when the ranked candidate pool was capped.
+        let matched = if req.text.trim().is_empty() {
+            base.matched
+        } else {
+            base.cards.len()
+        };
         let capacity_chars = budget.saturating_mul(recall::CHARS_PER_TOKEN);
         let mut body_chars = 0;
         let mut kept = Vec::new();

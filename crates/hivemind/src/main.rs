@@ -273,6 +273,17 @@ struct RememberArgs {
     /// For file evidence use `put`, then pass --evidence-artifact.
     #[arg(long, value_name = "ENTITY", conflicts_with = "files")]
     if_absent_about: Option<String>,
+    /// Require this active lease at commit. For files use put and --evidence-artifact.
+    #[arg(
+        long,
+        value_name = "WORK_ITEM",
+        requires = "lease_token",
+        conflicts_with = "files"
+    )]
+    lease: Option<String>,
+    /// Fencing token from lease acquire. Stale tokens and other holders are rejected.
+    #[arg(long, value_name = "TOKEN", requires = "lease")]
+    lease_token: Option<u64>,
     /// Hash of an already stored evidence artifact (repeatable).
     #[arg(long = "evidence-artifact", value_name = "HASH")]
     evidence_artifacts: Vec<BlobHash>,
@@ -393,6 +404,15 @@ struct BriefArgs {
     scopes: Vec<Scope>,
     #[command(flatten)]
     context: ContextArgs,
+    /// Include only these claim kinds (repeatable).
+    #[arg(long = "kind")]
+    kinds: Vec<ClaimKind>,
+    /// Include claims first recorded at or after a previous brief's as_of_offset.
+    #[arg(long, value_name = "OFFSET", requires = "store_id")]
+    since_offset: Option<u64>,
+    /// Store identity from the same JSON briefing as --since-offset.
+    #[arg(long, value_name = "ID", requires = "since_offset")]
+    store_id: Option<String>,
     /// Maximum claims to include in the briefing [default: 3].
     #[arg(long)]
     limit: Option<usize>,
@@ -402,6 +422,31 @@ struct BriefArgs {
     /// Read Copilot/Claude hook JSON from stdin (`prompt`, `cwd`) and emit `{"additionalContext": ...}` fail-open.
     #[arg(long)]
     hook_json: bool,
+}
+
+impl BriefArgs {
+    fn local_brief(&self, store: &Store, req: BriefRequest) -> Result<hivemind_engine::Brief> {
+        match (&self.store_id, self.since_offset) {
+            (Some(id), Some(offset)) => Ok(store.brief_since(&req, id, offset)?),
+            (None, None) => Ok(store.brief(&req)),
+            _ => anyhow::bail!("--store-id and --since-offset must be supplied together"),
+        }
+    }
+
+    fn params(
+        &self,
+        query: String,
+        scopes: &[Scope],
+        ctx: Context,
+        workspace: Option<PathBuf>,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "query": query, "scopes": scopes, "ctx": ctx.into_iter().collect::<Vec<_>>(),
+            "workspace": workspace, "kinds": self.kinds,
+            "since_offset": self.since_offset, "store_id": self.store_id,
+            "limit": self.limit, "budget": self.budget,
+        })
+    }
 }
 
 #[derive(Args, Debug)]
@@ -506,7 +551,7 @@ enum LeaseCmd {
 struct LeaseAcquireArgs {
     /// Work item id, such as wi:parser or issue:42.
     work_item: String,
-    /// Lease lifetime in seconds [default: 3600].
+    /// Lease lifetime in seconds.
     #[arg(long, default_value_t = 3600)]
     ttl_secs: u64,
     #[arg(long)]
@@ -834,14 +879,15 @@ fn run(cli: Cli) -> Result<()> {
             let ws = workspace_root(&args.context).or_else(|| std::env::current_dir().ok());
             let req = BriefRequest {
                 text: args.query.join(" "),
-                scopes: args.scopes,
+                scopes: args.scopes.clone(),
+                kinds: args.kinds.clone(),
                 context: context(&args.context),
                 workspace: ws,
                 limit: args.limit,
                 budget_tokens: args.budget,
                 ..BriefRequest::default()
             };
-            let brief = store.brief(&req);
+            let brief = args.local_brief(store, req)?;
             if out.json {
                 out.print_json(&brief)
             } else {
@@ -1086,6 +1132,8 @@ fn run_via_daemon(
                 "scope": args.scope,
                 "about": args.about,
                 "if_absent_about": args.if_absent_about,
+                "lease": args.lease,
+                "lease_token": args.lease_token,
                 "when": args.when,
                 "fields": args.fields,
                 "origin": args.origin,
@@ -1108,7 +1156,12 @@ fn run_via_daemon(
                 out.print_json(&result)
             } else {
                 println!(
-                    "remembered {} at offset {}",
+                    "{} {} at offset {}",
+                    if result["replayed"] == true {
+                        "already recorded"
+                    } else {
+                        "remembered"
+                    },
                     result["claim"].as_str().unwrap_or("?"),
                     result["offset"]
                 );
@@ -1148,16 +1201,13 @@ fn run_via_daemon(
             }
         }
         Command::Brief(args) => {
-            let ctx: Vec<(String, String)> = context(&args.context).into_iter().collect();
             let ws = workspace_root(&args.context).or_else(|| std::env::current_dir().ok());
-            let params = json!({
-                "query": args.query.join(" "),
-                "scopes": args.scopes,
-                "ctx": ctx,
-                "workspace": ws,
-                "limit": args.limit,
-                "budget": args.budget,
-            });
+            let params = args.params(
+                args.query.join(" "),
+                &args.scopes,
+                context(&args.context),
+                ws,
+            );
             let result = backend
                 .call_daemon("brief", params)?
                 .expect("daemon backend");
@@ -1731,28 +1781,25 @@ fn run_hook_brief(
     let backend = hivemind::backend::Backend::open_with_embedder(dir, no_fsync, embedder)?;
     let rendered = match backend {
         hivemind::backend::Backend::Daemon(mut client) => {
-            let ctx: Vec<_> = ctx_map.into_iter().collect();
-            let result = client.call(
-                "brief",
-                serde_json::json!({
-                    "query": query_text, "scopes": scopes, "ctx": ctx, "workspace": hook_cwd,
-                    "limit": args.limit, "budget": args.budget,
-                }),
-            )?;
+            let result =
+                client.call("brief", args.params(query_text, &scopes, ctx_map, hook_cwd))?;
             result["rendered"].as_str().unwrap_or_default().to_owned()
         }
         hivemind::backend::Backend::Local(store) => {
-            store
-                .brief(&BriefRequest {
+            args.local_brief(
+                &store,
+                BriefRequest {
                     text: query_text,
                     scopes,
+                    kinds: args.kinds.clone(),
                     context: ctx_map,
                     workspace: hook_cwd,
                     limit: args.limit,
                     budget_tokens: args.budget,
                     ..BriefRequest::default()
-                })
-                .rendered
+                },
+            )?
+            .rendered
         }
     };
 
@@ -1840,7 +1887,14 @@ fn remember(store: &Store, actor: &Actor, args: RememberArgs, out: &Output) -> R
         supersedes: resolve_all(store, &args.supersedes)?,
         idempotency_key: args.idempotency_key,
     };
-    let receipt = store.remember_with_guard(actor, request, args.if_absent_about.as_deref())?;
+    let guard = args.if_absent_about.as_deref();
+    let receipt = match (args.lease, args.lease_token) {
+        (Some(item), Some(token)) => {
+            store.remember_with_lease(actor, request, guard, &item, token)?
+        }
+        (None, None) => store.remember_with_guard(actor, request, guard)?,
+        _ => anyhow::bail!("--lease and --lease-token must be supplied together"),
+    };
     if out.json {
         return out.print_json(&receipt);
     }

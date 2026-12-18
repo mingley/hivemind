@@ -194,6 +194,8 @@ pub struct Card {
 pub struct BriefRequest {
     pub text: String,
     pub scopes: Vec<Scope>,
+    /// Restrict to these kinds before ranking or falling back to a small project.
+    pub kinds: Vec<ClaimKind>,
     pub context: Context,
     pub workspace: Option<std::path::PathBuf>,
     pub limit: Option<usize>,

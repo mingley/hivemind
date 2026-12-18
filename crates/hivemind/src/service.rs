@@ -17,7 +17,10 @@ use hivemind_engine::{BriefRequest, DEFAULT_EXPAND_TOP, Query, RecordedWindow, S
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::protocol::{Hello, PROTOCOL, RECALL_BY_TIME, RECALL_LATEST, REMEMBER_IF_ABSENT_ABOUT};
+use crate::protocol::{
+    BRIEF_FILTERED, Hello, PROTOCOL, RECALL_BY_TIME, RECALL_LATEST, REMEMBER_IF_ABSENT_ABOUT,
+    REMEMBER_WITH_LEASE,
+};
 
 mod feed;
 pub use feed::{DEFAULT_WATCH_LIMIT, MAX_WATCH_LIMIT, MAX_WATCH_WAIT_MS};
@@ -121,7 +124,7 @@ impl Service {
         };
         if !matches!(
             method,
-            "recall" | RECALL_BY_TIME | RECALL_LATEST | "show" | "brief"
+            "recall" | RECALL_BY_TIME | RECALL_LATEST | "show" | "brief" | BRIEF_FILTERED
         ) || self.store.next_offset() > min
         {
             return Ok(());
@@ -134,8 +137,8 @@ impl Service {
             "show" => {
                 ShowParams::deserialize(&params)?;
             }
-            "brief" => {
-                BriefParams::deserialize(&params)?;
+            "brief" | BRIEF_FILTERED => {
+                BriefParams::deserialize(&params)?.validate_cursor()?;
             }
             _ => {
                 RecallParams::deserialize(&params)?;
@@ -151,7 +154,7 @@ impl Service {
 
     fn check_workspace(&self, method: &str, params: &Value) -> Result<()> {
         if !self.local_workspace
-            && matches!(method, "brief" | "show")
+            && matches!(method, "brief" | BRIEF_FILTERED | "show")
             && params
                 .get("workspace")
                 .is_some_and(|value| !value.is_null())
@@ -176,9 +179,11 @@ impl Service {
         let params = force_actor_principal(params, principal);
         match method {
             "hello" | "ping" => Ok(serde_json::to_value(self.hello())?),
-            "remember" | REMEMBER_IF_ABSENT_ABOUT => self.remember(method, params),
+            "remember" | REMEMBER_IF_ABSENT_ABOUT | REMEMBER_WITH_LEASE => {
+                self.remember(method, params)
+            }
             "recall" | RECALL_BY_TIME | RECALL_LATEST => self.recall(method, params),
-            "brief" => self.brief(params),
+            "brief" | BRIEF_FILTERED => self.brief(params),
             "show" => self.show(params),
             "retract" => self.retract(params),
             "forget" => self.forget(params),
@@ -252,6 +257,11 @@ impl Service {
         if method == REMEMBER_IF_ABSENT_ABOUT && p.if_absent_about.is_none() {
             anyhow::bail!("{REMEMBER_IF_ABSENT_ABOUT} requires an if_absent_about entity");
         }
+        let lease = match (p.lease.as_deref(), p.lease_token) {
+            (Some(item), Some(token)) => Some((item, token)),
+            (None, None) if method != REMEMBER_WITH_LEASE => None,
+            _ => anyhow::bail!("remember requires both lease and lease_token for a guarded write"),
+        };
         let actor = self.actor_from(&p.actor);
         let now = Timestamp::now();
         let mut data = ClaimData::new(p.kind, p.statement, p.scope);
@@ -314,9 +324,13 @@ impl Service {
             req.supersedes = resolve_many(&self.store, &ids)?;
         }
         req.idempotency_key = p.idempotency_key;
-        let receipt = self
-            .store
-            .remember_with_guard(&actor, req, p.if_absent_about.as_deref())?;
+        let guard = p.if_absent_about.as_deref();
+        let receipt = match lease {
+            Some((item, token)) => self
+                .store
+                .remember_with_lease(&actor, req, guard, item, token)?,
+            None => self.store.remember_with_guard(&actor, req, guard)?,
+        };
         crate::obs::record_remember();
         Ok(serde_json::to_value(receipt)?)
     }
@@ -360,9 +374,11 @@ impl Service {
 
     fn brief(&self, params: Value) -> Result<Value> {
         let p: BriefParams = serde_json::from_value(params)?;
+        p.validate_cursor()?;
         self.wait_if_needed(p.min_offset)?;
         let req = BriefRequest {
             text: p.query.unwrap_or_default(),
+            kinds: p.kinds.unwrap_or_default(),
             scopes: p.scopes.unwrap_or_default(),
             context: ctx_map(p.ctx.unwrap_or_default()),
             workspace: p.workspace,
@@ -371,7 +387,10 @@ impl Service {
             min_offset: p.min_offset,
             ..BriefRequest::default()
         };
-        let brief = self.store.brief(&req);
+        let brief = match p.store_id.as_deref().zip(p.since_offset) {
+            Some((id, offset)) => self.store.brief_since(&req, id, offset)?,
+            None => self.store.brief(&req),
+        };
         crate::obs::record_recall();
         Ok(serde_json::to_value(brief)?)
     }
@@ -554,6 +573,8 @@ struct RememberParams {
     scope: Scope,
     about: Option<Vec<String>>,
     if_absent_about: Option<String>,
+    lease: Option<String>,
+    lease_token: Option<u64>,
     when: Option<Vec<(String, String)>>,
     fields: Option<Vec<(String, String)>>,
     supersedes: Option<Vec<String>>,
@@ -608,12 +629,25 @@ struct RecallParams {
 #[derive(Debug, Deserialize)]
 struct BriefParams {
     query: Option<String>,
+    kinds: Option<Vec<ClaimKind>>,
+    since_offset: Option<u64>,
+    store_id: Option<String>,
     scopes: Option<Vec<Scope>>,
     ctx: Option<Vec<(String, String)>>,
     workspace: Option<PathBuf>,
     limit: Option<usize>,
     budget: Option<usize>,
     min_offset: Option<u64>,
+}
+
+impl BriefParams {
+    fn validate_cursor(&self) -> Result<()> {
+        anyhow::ensure!(
+            self.store_id.is_some() == self.since_offset.is_some(),
+            "brief requires store_id and since_offset together"
+        );
+        Ok(())
+    }
 }
 
 #[derive(Debug, Deserialize)]
