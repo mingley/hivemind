@@ -508,16 +508,35 @@ impl Store {
         request: Remember,
         if_absent_about: Option<&str>,
     ) -> Result<Receipt> {
-        let Remember {
-            mut data,
-            supersedes,
-            idempotency_key,
-        } = request;
-        sanitize(&mut data);
-        let if_absent_about = if_absent_about.map(clean_entity);
-        if let Some(entity) = &if_absent_about {
+        self.remember_checked(actor, request, if_absent_about, None)
+    }
+
+    /// Record a claim only while the actor holds this work item with the given
+    /// fencing token. The lease check and append share the same writer lock.
+    /// An acknowledged retry returns its original receipt even after handoff.
+    pub fn remember_with_lease(
+        &self,
+        actor: &Actor,
+        request: Remember,
+        if_absent_about: Option<&str>,
+        work_item: &str,
+        token: u64,
+    ) -> Result<Receipt> {
+        let work_item = clean_work_item(work_item)?;
+        self.remember_checked(actor, request, if_absent_about, Some((work_item, token)))
+    }
+
+    /// Normalize and validate the claim locally, including default review
+    /// dates and hygiene checks. Admission and references are checked on write.
+    pub fn prepare_claim(data: &mut ClaimData) -> Result<()> {
+        Self::prepare_claim_with_guard(data, None)
+    }
+
+    fn prepare_claim_with_guard(data: &mut ClaimData, if_absent_about: Option<&str>) -> Result<()> {
+        sanitize(data);
+        if let Some(entity) = if_absent_about {
             data.about.retain(|key| key != entity);
-            data.about.push(entity.clone());
+            data.about.push(entity.to_owned());
         }
         if data.review_by.is_none() {
             data.review_by = default_review_by(data.kind, Timestamp::now());
@@ -526,6 +545,23 @@ impl Store {
         if let Some(kind) = data.strings().into_iter().find_map(hygiene::find_secret) {
             return Err(Error::Secret(kind));
         }
+        Ok(())
+    }
+
+    fn remember_checked(
+        &self,
+        actor: &Actor,
+        request: Remember,
+        if_absent_about: Option<&str>,
+        fence: Option<(String, u64)>,
+    ) -> Result<Receipt> {
+        let Remember {
+            mut data,
+            supersedes,
+            idempotency_key,
+        } = request;
+        let if_absent_about = if_absent_about.map(clean_entity);
+        Self::prepare_claim_with_guard(&mut data, if_absent_about.as_deref())?;
         let claim = ClaimId::generate();
         let statement = data.statement.clone();
         // Request-local validation can run in parallel. State-dependent
@@ -533,6 +569,9 @@ impl Store {
         let _maintenance = self.maintenance.lock();
         let receipt = self
             .commit(actor, idempotency_key, |state| {
+                if let Some((work_item, token)) = fence {
+                    check_fence(state, &work_item, actor, token, Timestamp::now())?;
+                }
                 if let Some(entity) = if_absent_about
                     && let Some(claim) = state.active_about_in_scope(&entity, &data.scope)
                 {
@@ -1737,6 +1776,24 @@ impl Store {
         Ok(())
     }
 
+    fn commit_lease(
+        &self,
+        actor: &Actor,
+        work_item: &str,
+        build: impl FnOnce(&State) -> Result<EventBody>,
+    ) -> Result<LeaseReceipt> {
+        // Hold the reentrant writer lock through the snapshot so a concurrent
+        // acquisition cannot replace this receipt's token or note.
+        let _maintenance = self.maintenance.lock();
+        let receipt = self.commit_event(actor, None, build)?;
+        let lease = self.lease(work_item).expect("lease event just applied");
+        Ok(LeaseReceipt {
+            event: receipt.event,
+            offset: receipt.offset,
+            lease,
+        })
+    }
+
     /// Acquire an exclusive lease on `work_item`. Fails if another principal
     /// still holds an unexpired lease. Returns a fencing token that must be
     /// presented on renew/release (and optionally on gated writes).
@@ -1750,7 +1807,7 @@ impl Store {
         let work_item = clean_work_item(work_item)?;
         let note = note.map(clean_note).transpose()?.filter(|s| !s.is_empty());
         let ttl_ms = duration_millis(ttl)?;
-        let receipt = self.commit_event(actor, None, |state| {
+        self.commit_lease(actor, &work_item, |state| {
             let now = Timestamp::now();
             let next_token = match state.leases.get(&work_item) {
                 Some(lease) if lease.is_active(now) && lease.holder.as_ref() != actor.principal => {
@@ -1768,14 +1825,8 @@ impl Store {
                 work_item: work_item.clone(),
                 token: next_token,
                 expires_at: now.plus_millis(ttl_ms),
-                note: note.clone(),
+                note,
             })
-        })?;
-        let lease = self.lease(&work_item).expect("lease just acquired");
-        Ok(LeaseReceipt {
-            event: receipt.event,
-            offset: receipt.offset,
-            lease,
         })
     }
 
@@ -1789,24 +1840,14 @@ impl Store {
     ) -> Result<LeaseReceipt> {
         let work_item = clean_work_item(work_item)?;
         let ttl_ms = duration_millis(ttl)?;
-        let receipt = self.commit_event(actor, None, |state| {
+        self.commit_lease(actor, &work_item, |state| {
             let now = Timestamp::now();
-            let lease = state
-                .leases
-                .get(&work_item)
-                .ok_or_else(|| Error::NotFound(format!("no lease for `{work_item}`")))?;
-            check_fence(lease, actor, token, now)?;
+            check_fence(state, &work_item, actor, token, now)?;
             Ok(EventBody::LeaseRenewed {
                 work_item: work_item.clone(),
                 token,
                 expires_at: now.plus_millis(ttl_ms),
             })
-        })?;
-        let lease = self.lease(&work_item).expect("lease just renewed");
-        Ok(LeaseReceipt {
-            event: receipt.event,
-            offset: receipt.offset,
-            lease,
         })
     }
 
@@ -1818,23 +1859,13 @@ impl Store {
         token: u64,
     ) -> Result<LeaseReceipt> {
         let work_item = clean_work_item(work_item)?;
-        let receipt = self.commit_event(actor, None, |state| {
+        self.commit_lease(actor, &work_item, |state| {
             let now = Timestamp::now();
-            let lease = state
-                .leases
-                .get(&work_item)
-                .ok_or_else(|| Error::NotFound(format!("no lease for `{work_item}`")))?;
-            check_fence(lease, actor, token, now)?;
+            check_fence(state, &work_item, actor, token, now)?;
             Ok(EventBody::LeaseReleased {
                 work_item: work_item.clone(),
                 token,
             })
-        })?;
-        let lease = self.lease(&work_item).expect("lease just released");
-        Ok(LeaseReceipt {
-            event: receipt.event,
-            offset: receipt.offset,
-            lease,
         })
     }
 
@@ -1858,16 +1889,18 @@ impl Store {
         rows
     }
 
-    /// Rejects a stale fencing token. Used by callers that gate writes on a lease.
+    /// Check the fence at this instant. To also guard a claim write against
+    /// concurrent handoff, use [`Self::remember_with_lease`].
     pub fn check_lease_token(&self, work_item: &str, token: u64, principal: &str) -> Result<()> {
         let work_item = clean_work_item(work_item)?;
-        let state = self.state.read();
-        let lease = state
-            .leases
-            .get(&work_item)
-            .ok_or_else(|| Error::NotFound(format!("no lease for `{work_item}`")))?;
         let actor = Actor::agent(principal);
-        check_fence(lease, &actor, token, Timestamp::now())
+        check_fence(
+            &self.state.read(),
+            &work_item,
+            &actor,
+            token,
+            Timestamp::now(),
+        )
     }
 
     pub fn stats(&self) -> Stats {
@@ -2022,7 +2055,17 @@ fn duration_millis(ttl: Duration) -> Result<i64> {
     Ok(ms)
 }
 
-fn check_fence(lease: &LeaseRow, actor: &Actor, token: u64, now: Timestamp) -> Result<()> {
+fn check_fence(
+    state: &State,
+    work_item: &str,
+    actor: &Actor,
+    token: u64,
+    now: Timestamp,
+) -> Result<()> {
+    let lease = state
+        .leases
+        .get(work_item)
+        .ok_or_else(|| Error::NotFound(format!("no lease for `{work_item}`")))?;
     if lease.released {
         return Err(Error::Conflict(format!(
             "lease for `{}` is already released (token {})",
