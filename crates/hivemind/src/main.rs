@@ -826,7 +826,7 @@ fn run(cli: Cli) -> Result<()> {
             if out.json {
                 out.print_json(&result)
             } else {
-                print_recall(&result);
+                print_recall(result.into());
                 Ok(())
             }
         }
@@ -1137,8 +1137,15 @@ fn run_via_daemon(
             let result = backend
                 .call_daemon("recall", params)?
                 .expect("daemon backend");
-            // Text mode prints the JSON cards; full card formatting needs a local store.
-            out.print_json(&result)
+            if out.json {
+                out.print_json(&result)
+            } else {
+                print_recall(
+                    serde_json::from_value(result)
+                        .context("cannot render recall response from hivemindd (try --json)")?,
+                );
+                Ok(())
+            }
         }
         Command::Brief(args) => {
             let ctx: Vec<(String, String)> = context(&args.context).into_iter().collect();
@@ -1858,7 +1865,30 @@ fn resolve_all(store: &Store, ids: &[String]) -> Result<Vec<ClaimId>> {
         .collect()
 }
 
-fn print_recall(result: &Recall) {
+/// Text output needs only the cards and summary. The engine's static ranking
+/// name stays in the full JSON response and need not be decoded from the wire.
+#[derive(serde::Deserialize)]
+struct RecallDisplay {
+    cards: Vec<hivemind_engine::Card>,
+    matched: usize,
+    omitted: usize,
+    estimated_tokens: usize,
+    as_of_offset: u64,
+}
+
+impl From<Recall> for RecallDisplay {
+    fn from(result: Recall) -> Self {
+        Self {
+            cards: result.cards,
+            matched: result.matched,
+            omitted: result.omitted,
+            estimated_tokens: result.estimated_tokens,
+            as_of_offset: result.as_of_offset,
+        }
+    }
+}
+
+fn print_recall(result: RecallDisplay) {
     if result.cards.is_empty() {
         println!("no matching memories");
         return;

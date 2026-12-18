@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// The reader's context fingerprint: repository, branch, OS, architecture,
 /// toolchain and dependency versions.
@@ -16,7 +16,7 @@ pub type Context = BTreeMap<String, String>;
 /// Condition keys with these prefixes hold version requirements (semver).
 const VERSION_KEY_PREFIXES: &[&str] = &["dep:", "toolchain:", "version:"];
 
-#[derive(Clone, PartialEq, Eq, Debug, Serialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum Applicability {
     /// The claim has no conditions.

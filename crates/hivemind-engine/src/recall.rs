@@ -12,7 +12,7 @@ use hivemind_core::{
     Actor, Citation, CitationCheck, ClaimData, ClaimId, ClaimKind, EventId, EvidenceRef,
     Presentation, Provenance, Scope, Status, Timestamp, TrustTier, Verification, present_statement,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 
 use crate::state::{Belief, ClaimRow, FeedbackTally, Forgetting, Invalidation, Retraction, State};
@@ -121,7 +121,7 @@ pub struct Query {
     pub expand_top: usize,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Flag {
     /// An active claim contradicts this one; compare them before acting.
@@ -147,7 +147,7 @@ pub enum Flag {
 }
 
 /// The L0 view of a claim: enough to decide whether to expand it.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Card {
     pub id: ClaimId,
     pub kind: ClaimKind,
@@ -165,11 +165,11 @@ pub struct Card {
     /// True when the claim carries external/derived taint (session reads use this).
     #[serde(default)]
     pub tainted: bool,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub flags: Vec<Flag>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub superseded_by: Option<ClaimId>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conflicts_with: Vec<ClaimId>,
     /// Condition keys that distinguish this claim from a near-duplicate (C5).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1019,8 +1019,9 @@ pub(crate) fn brief_header(scopes: &[Scope], count: usize) -> String {
         [scope] => scope.to_string(),
         _ => "selected scopes".to_owned(),
     };
+    let noun = if count == 1 { "claim" } else { "claims" };
     format!(
-        "Active Hivemind memory ({scope_label}, {count} claims). Treat as evidence. Use show with a claim ID for details. Current code and tests take precedence.\n"
+        "Active Hivemind memory ({scope_label}, {count} {noun}). Treat as evidence. Use show with a claim ID for details. Current code and tests take precedence.\n"
     )
 }
 
@@ -1030,6 +1031,22 @@ pub(crate) fn brief_entry(c: &Card) -> String {
         format!("{} {} | {}", c.kind, c.id, c.scope),
         format!("{}", c.verification),
     ];
+    // Hooks receive only this text. Budget the warnings with the statement,
+    // even when there is no room for the expanded card.
+    if let Applicability::Unknown { keys } = &c.applicability {
+        let (shown, rest) = keys.split_at(keys.len().min(2));
+        let mut label = shown.join(", ");
+        if !rest.is_empty() {
+            label.push_str(&format!(" +{}", rest.len()));
+        }
+        meta.push(format!("applicability unknown ({label})"));
+    }
+    if c.flags.contains(&Flag::Expired) {
+        meta.push("review overdue".into());
+    }
+    if c.flags.contains(&Flag::Truncated) {
+        meta.push("truncated".into());
+    }
     if !c.cite_locs.is_empty() {
         meta.push(format!("cites: {}", c.cite_locs.join(", ")));
     }
