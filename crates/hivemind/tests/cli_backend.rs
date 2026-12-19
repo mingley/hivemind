@@ -235,3 +235,49 @@ fn a_worker_can_retry_after_release_and_brief_only_new_decisions() {
         fails(&["brief", "--store-id", id], "--since-offset");
     }
 }
+
+#[test]
+fn lease_text_uses_the_expiry_from_json_with_or_without_a_daemon() {
+    for use_daemon in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let _daemon = use_daemon.then(|| spawn(dir));
+        let show = || {
+            let raw = run(dir, &["--json", "lease", "show", "demo:parser"]);
+            let lease: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(lease["holder"], "worker");
+            assert_eq!(lease["token"], 1);
+            hivemind_core::Timestamp::from_millis(lease["expires_at"].as_i64().unwrap())
+        };
+
+        assert_eq!(run(dir, &["lease", "show"]), "(no leases)\n");
+        let acquired = run(dir, &["lease", "acquire", "demo:parser"]);
+        assert_eq!(
+            acquired,
+            format!("acquired demo:parser token 1 expires {}\n", show())
+        );
+        let renewed = run(
+            dir,
+            &["lease", "renew", "demo:parser", "1", "--ttl-secs", "600"],
+        );
+        let expiry = show();
+        assert_eq!(
+            renewed,
+            format!("renewed demo:parser token 1 expires {expiry}\n")
+        );
+        let active = format!("demo:parser token 1 holder worker expires {expiry} active=true\n");
+        assert_eq!(run(dir, &["lease", "show", "demo:parser"]), active);
+        assert_eq!(run(dir, &["lease", "show"]), active);
+        assert_eq!(
+            run(dir, &["lease", "release", "demo:parser", "1"]),
+            "released demo:parser token 1\n"
+        );
+        let list: Value = serde_json::from_str(&run(dir, &["--json", "lease", "show"])).unwrap();
+        assert_eq!(list[0]["released"], true);
+        assert_eq!(list[0]["active"], false);
+        assert_eq!(
+            run(dir, &["lease", "show"]),
+            active.replace("active=true", "active=false")
+        );
+    }
+}

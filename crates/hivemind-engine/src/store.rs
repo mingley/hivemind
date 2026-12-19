@@ -133,7 +133,7 @@ pub struct Remember {
 }
 
 /// Public view of a lease projection.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LeaseView {
     pub work_item: String,
     pub token: u64,
@@ -163,7 +163,7 @@ impl LeaseView {
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LeaseReceipt {
     pub event: EventId,
     pub offset: u64,

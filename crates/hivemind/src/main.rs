@@ -19,8 +19,8 @@ use hivemind_core::{
     Method, Origin, Outcome, Provenance, RetractReason, Scope, Timestamp,
 };
 use hivemind_engine::{
-    BriefRequest, ClaimDetail, DEFAULT_EXPAND_TOP, Query, Recall, Receipt, RecordedWindow,
-    Remember, Store, render_card,
+    BriefRequest, ClaimDetail, DEFAULT_EXPAND_TOP, LeaseReceipt, LeaseView, Query, Recall, Receipt,
+    RecordedWindow, Remember, Store, render_card,
 };
 use serde::Serialize;
 
@@ -1342,7 +1342,7 @@ fn run_via_daemon(
                 let result = backend
                     .call_daemon("lease_acquire", params)?
                     .expect("daemon backend");
-                print_lease_json(&out, &result)
+                cmd.print_daemon_result(&out, result)
             }
             LeaseCmd::Renew(args) => {
                 let params = json!({
@@ -1354,7 +1354,7 @@ fn run_via_daemon(
                 let result = backend
                     .call_daemon("lease_renew", params)?
                     .expect("daemon backend");
-                print_lease_json(&out, &result)
+                cmd.print_daemon_result(&out, result)
             }
             LeaseCmd::Release(args) => {
                 let params = json!({
@@ -1365,14 +1365,14 @@ fn run_via_daemon(
                 let result = backend
                     .call_daemon("lease_release", params)?
                     .expect("daemon backend");
-                print_lease_json(&out, &result)
+                cmd.print_daemon_result(&out, result)
             }
             LeaseCmd::Show { work_item } => {
                 let params = json!({ "work_item": work_item });
                 let result = backend
                     .call_daemon("lease_show", params)?
                     .expect("daemon backend");
-                out.print_json(&result)
+                cmd.print_daemon_result(&out, result)
             }
         },
         Command::Put(args) => {
@@ -1496,107 +1496,97 @@ fn run_export(store: &Store, args: ExportArgs, out: &Output) -> Result<()> {
     }
 }
 
-fn print_lease_json(out: &Output, result: &serde_json::Value) -> Result<()> {
-    if out.json {
-        return out.print_json(result);
+impl LeaseCmd {
+    fn print_daemon_result(&self, out: &Output, result: serde_json::Value) -> Result<()> {
+        if out.json {
+            return out.print_json(&result);
+        }
+        // The wire timestamp is Unix milliseconds. Decode it before formatting
+        // so both backends print the same UTC expiry.
+        const HELP: &str = "cannot render lease response from hivemindd (try --json)";
+        match self {
+            Self::Show { work_item: None } => {
+                let leases: Vec<LeaseView> = serde_json::from_value(result).context(HELP)?;
+                self.print_list(&leases);
+            }
+            Self::Show { work_item: Some(_) } => {
+                self.print_one(&serde_json::from_value(result).context(HELP)?);
+            }
+            _ => {
+                let receipt: LeaseReceipt = serde_json::from_value(result).context(HELP)?;
+                self.print_one(&receipt.lease);
+            }
+        }
+        Ok(())
     }
-    let lease = &result["lease"];
-    println!(
-        "lease {} token {} holder {} expires {} active={}",
-        lease["work_item"].as_str().unwrap_or("?"),
-        lease["token"],
-        lease["holder"].as_str().unwrap_or("?"),
-        lease["expires_at"].as_str().unwrap_or("?"),
-        lease["active"]
-    );
-    Ok(())
+
+    fn print_one(&self, lease: &LeaseView) {
+        let item = &lease.work_item;
+        let token = lease.token;
+        match self {
+            Self::Acquire(_) => {
+                println!("acquired {item} token {token} expires {}", lease.expires_at)
+            }
+            Self::Renew(_) => println!("renewed {item} token {token} expires {}", lease.expires_at),
+            Self::Release(_) => println!("released {item} token {token}"),
+            Self::Show { .. } => println!(
+                "{item} token {token} holder {} expires {} active={}",
+                lease.holder, lease.expires_at, lease.active
+            ),
+        }
+    }
+
+    fn print_list(&self, leases: &[LeaseView]) {
+        if leases.is_empty() {
+            println!("(no leases)");
+        }
+        for lease in leases {
+            self.print_one(lease);
+        }
+    }
 }
 
 fn run_lease(store: &Store, actor: &Actor, cmd: LeaseCmd, out: &Output) -> Result<()> {
-    match cmd {
-        LeaseCmd::Acquire(args) => {
-            let receipt = store.acquire_lease(
-                actor,
-                &args.work_item,
-                std::time::Duration::from_secs(args.ttl_secs),
-                args.note.as_deref(),
-            )?;
+    let receipt = match &cmd {
+        LeaseCmd::Acquire(args) => store.acquire_lease(
+            actor,
+            &args.work_item,
+            std::time::Duration::from_secs(args.ttl_secs),
+            args.note.as_deref(),
+        )?,
+        LeaseCmd::Renew(args) => store.renew_lease(
+            actor,
+            &args.work_item,
+            args.token,
+            std::time::Duration::from_secs(args.ttl_secs),
+        )?,
+        LeaseCmd::Release(args) => store.release_lease(actor, &args.work_item, args.token)?,
+        LeaseCmd::Show {
+            work_item: Some(id),
+        } => {
+            let lease = store
+                .lease(id)
+                .ok_or_else(|| anyhow!("no lease for `{id}`"))?;
             if out.json {
-                out.print_json(&receipt)
-            } else {
-                println!(
-                    "acquired {} token {} expires {}",
-                    receipt.lease.work_item, receipt.lease.token, receipt.lease.expires_at
-                );
-                Ok(())
+                return out.print_json(&lease);
             }
+            cmd.print_one(&lease);
+            return Ok(());
         }
-        LeaseCmd::Renew(args) => {
-            let receipt = store.renew_lease(
-                actor,
-                &args.work_item,
-                args.token,
-                std::time::Duration::from_secs(args.ttl_secs),
-            )?;
+        LeaseCmd::Show { work_item: None } => {
+            let leases = store.leases();
             if out.json {
-                out.print_json(&receipt)
-            } else {
-                println!(
-                    "renewed {} token {} expires {}",
-                    receipt.lease.work_item, receipt.lease.token, receipt.lease.expires_at
-                );
-                Ok(())
+                return out.print_json(&leases);
             }
+            cmd.print_list(&leases);
+            return Ok(());
         }
-        LeaseCmd::Release(args) => {
-            let receipt = store.release_lease(actor, &args.work_item, args.token)?;
-            if out.json {
-                out.print_json(&receipt)
-            } else {
-                println!(
-                    "released {} token {}",
-                    receipt.lease.work_item, receipt.lease.token
-                );
-                Ok(())
-            }
-        }
-        LeaseCmd::Show { work_item } => {
-            if let Some(id) = work_item {
-                let lease = store
-                    .lease(&id)
-                    .ok_or_else(|| anyhow!("no lease for `{id}`"))?;
-                if out.json {
-                    out.print_json(&lease)
-                } else {
-                    println!(
-                        "{} token {} holder {} expires {} active={}",
-                        lease.work_item, lease.token, lease.holder, lease.expires_at, lease.active
-                    );
-                    Ok(())
-                }
-            } else {
-                let leases = store.leases();
-                if out.json {
-                    out.print_json(&leases)
-                } else if leases.is_empty() {
-                    println!("(no leases)");
-                    Ok(())
-                } else {
-                    for lease in leases {
-                        println!(
-                            "{} token {} holder {} expires {} active={}",
-                            lease.work_item,
-                            lease.token,
-                            lease.holder,
-                            lease.expires_at,
-                            lease.active
-                        );
-                    }
-                    Ok(())
-                }
-            }
-        }
+    };
+    if out.json {
+        return out.print_json(&receipt);
     }
+    cmd.print_one(&receipt.lease);
+    Ok(())
 }
 
 fn daemon_receipt(out: &Output, result: &serde_json::Value, verb: &str) -> Result<()> {

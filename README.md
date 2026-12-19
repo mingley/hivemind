@@ -76,6 +76,10 @@ to save another checkpoint. The brief ranks active, trusted claims within a
 token budget. Use [`watch`](#follow-a-teammates-updates-on-main) when you
 need every event, including changes to earlier claims.
 
+To check who holds the task, run `hivemind --dir "$demo" lease show parser:comments`.
+The CLI shows the expiry in UTC and whether the lease is active. For scripts,
+add `--json` to read `expires_at` in Unix milliseconds and `released` as a boolean.
+
 The lease guard is opt-in. Hivemind checks the holder, token and expiry in
 the same operation that records the claim. After release, a stale worker's
 next guarded write fails. Retrying the original request with the same key
