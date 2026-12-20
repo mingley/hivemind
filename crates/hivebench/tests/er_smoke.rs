@@ -4,6 +4,50 @@ use hivebench::scenario::load_scenario;
 use tempfile::TempDir;
 
 #[test]
+fn stale_rate_counts_each_current_result_once_across_conditions() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("timeline.yaml"), "[]").unwrap();
+    std::fs::write(
+        dir.path().join("memories.gold.yaml"),
+        r#"
+- {id: new, kind: fact, scope: global, statement: "Parser counts bytes"}
+- {id: old, kind: fact, scope: global, statement: "Parser counts characters", status: superseded}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("probes.yaml"),
+        r#"
+- {id: now, query: parser, expect: {claim_ids: [new]}}
+- {id: history, query: parser, include_history: true, expect: {claim_ids: [old, new]}}
+"#,
+    )
+    .unwrap();
+    let mut scenario = load_scenario(dir.path()).unwrap();
+    for condition in [Condition::Hivemind, Condition::B2] {
+        let m = run_er(&scenario, condition, 8).unwrap();
+        assert_eq!((m.ranked, m.current_ranked, m.stale_hits), (4, 2, 1));
+        assert_eq!(m.stale_hit_rate(), 0.5);
+        assert_eq!(m.hits_at_k, 3);
+    }
+    scenario.probes[1].k = Some(1);
+    for condition in [Condition::B1b, Condition::B1c, Condition::Oracle] {
+        let m = run_er(&scenario, condition, 8).unwrap();
+        assert_eq!((m.ranked, m.current_ranked, m.stale_hits), (2, 1, 0));
+    }
+
+    // The stale result is still ranked when it's a distractor and the
+    // probe expects abstention. Neither property should hide it.
+    scenario.distractors.push(scenario.gold.pop().unwrap());
+    scenario.probes.truncate(1);
+    scenario.probes[0].expect.claim_ids.clear();
+    scenario.probes[0].expect.abstain = true;
+    let m = run_er(&scenario, Condition::Hivemind, 8).unwrap();
+    assert_eq!((m.ranked, m.current_ranked, m.stale_hits), (2, 2, 1));
+    assert_eq!((m.abstain_total, m.abstain_correct), (1, 0));
+}
+
+#[test]
 fn scenario_01_hivemind_hits_gold() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../scenarios/01-recurring-ci-failure");

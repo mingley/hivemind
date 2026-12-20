@@ -33,7 +33,20 @@ Each directory contains:
 | [11-stale-convention](11-stale-convention/) | Stale convention vs code | `project:acme/ledger` |
 | [12-parallel-agents-leases](12-parallel-agents-leases/) | Parallel agents + lease reclaim | `project:acme/protocol` |
 
-Load with `hivebench` (`load_scenarios("scenarios")`). Token ledger:
+## Reading retrieval results
+
+Run `cargo run --locked -p hivebench -- er 04-handoff-partial-work --json`
+to inspect one probe. `ranked` counts all results returned within each
+probe's top k. `current_ranked` excludes probes that request history.
+The stale-hit rate divides `stale_hits` by `current_ranked`, or reports zero
+when there are no current results. Each result counts once, even if both
+the engine and an inactive gold or distractor label flag it as stale.
+
+Scenario 04 measures retrieval of two handoff records. The sample source
+and test already reveal the intended boundary behavior, so retrieving both
+records cannot establish that another agent needed the handoff to finish.
+
+## Token ledger
 
 ```bash
 cargo run -p hivebench -- ledger --condition hivemind 01-recurring-ci-failure

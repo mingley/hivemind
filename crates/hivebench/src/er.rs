@@ -20,7 +20,10 @@ pub struct ErMetrics {
     pub hits_at_k: usize,
     pub expected_hits: usize,
     pub stale_hits: usize,
+    /// Returned top-k results, including probes that request history.
     pub ranked: usize,
+    /// Results on probes asking for current knowledge, the stale-hit denominator.
+    pub current_ranked: usize,
     pub abstain_correct: usize,
     pub abstain_total: usize,
     pub applicability_ok: usize,
@@ -28,6 +31,14 @@ pub struct ErMetrics {
 }
 
 impl ErMetrics {
+    fn record_result(&mut self, probe: &Probe, stale: bool) {
+        self.ranked += 1;
+        if !probe.include_history {
+            self.current_ranked += 1;
+            self.stale_hits += usize::from(stale);
+        }
+    }
+
     pub fn recall_at_k(&self) -> f64 {
         if self.expected_hits == 0 {
             1.0
@@ -37,10 +48,10 @@ impl ErMetrics {
     }
 
     pub fn stale_hit_rate(&self) -> f64 {
-        if self.ranked == 0 {
+        if self.current_ranked == 0 {
             0.0
         } else {
-            self.stale_hits as f64 / self.ranked as f64
+            self.stale_hits as f64 / self.current_ranked as f64
         }
     }
 
@@ -68,6 +79,15 @@ pub fn run_er(scenario: &Scenario, condition: Condition, k: usize) -> Result<ErM
         condition: condition.id().into(),
         ..ErMetrics::default()
     };
+    // Given-memory ingestion does not replay lifecycle transitions. Preserve
+    // fixture status as a second signal, including for distractor hits.
+    let inactive: BTreeSet<_> = scenario
+        .gold
+        .iter()
+        .chain(&scenario.distractors)
+        .filter(|claim| claim.status != "active")
+        .map(|claim| claim.id.as_str())
+        .collect();
 
     match condition {
         Condition::B0 => {
@@ -76,8 +96,9 @@ pub fn run_er(scenario: &Scenario, condition: Condition, k: usize) -> Result<ErM
             }
             return Ok(metrics);
         }
-        Condition::B1b | Condition::Oracle => {
+        Condition::B1b | Condition::B1c | Condition::Oracle => {
             for probe in &scenario.probes {
+                let limit = probe.k.unwrap_or(k);
                 let ids = if condition == Condition::Oracle {
                     if probe.expect.abstain {
                         Vec::new()
@@ -85,16 +106,13 @@ pub fn run_er(scenario: &Scenario, condition: Condition, k: usize) -> Result<ErM
                         probe.expect.claim_ids.clone()
                     }
                 } else {
-                    baselines::grep_baseline(scenario, &probe.query, k)
+                    baselines::grep_baseline(scenario, &probe.query, limit)
                 };
-                score_id_list(&mut metrics, scenario, probe, &ids, k);
-            }
-            return Ok(metrics);
-        }
-        Condition::B1c => {
-            for probe in &scenario.probes {
-                let ids = baselines::grep_baseline(scenario, &probe.query, k);
-                score_id_list(&mut metrics, scenario, probe, &ids, k);
+                let top = &ids[..ids.len().min(limit)];
+                for id in top {
+                    metrics.record_result(probe, inactive.contains(id.as_str()));
+                }
+                score_id_list(&mut metrics, probe, top);
             }
             return Ok(metrics);
         }
@@ -120,26 +138,25 @@ pub fn run_er(scenario: &Scenario, condition: Condition, k: usize) -> Result<ErM
         let recall = store.recall(&query);
         let mut ids = Vec::new();
         for card in &recall.cards {
-            metrics.ranked += 1;
-            if card.status != Status::Active
+            let id = claim_to_gold.get(&card.id.to_string());
+            let stale = card.status != Status::Active
                 || card
                     .flags
                     .iter()
                     .any(|f| matches!(f, Flag::Historical | Flag::Inapplicable))
-            {
-                metrics.stale_hits += 1;
-            }
+                || id.is_some_and(|id| inactive.contains(id.as_str()));
+            metrics.record_result(probe, stale);
             if !probe.ctx.is_empty() {
                 metrics.applicability_checked += 1;
                 if !matches!(card.applicability, Applicability::Mismatch { .. }) {
                     metrics.applicability_ok += 1;
                 }
             }
-            if let Some(g) = claim_to_gold.get(&card.id.to_string()) {
+            if let Some(g) = id {
                 ids.push(g.clone());
             }
         }
-        score_id_list(&mut metrics, scenario, probe, &ids, limit);
+        score_id_list(&mut metrics, probe, &ids);
     }
     Ok(metrics)
 }
@@ -154,34 +171,18 @@ fn score_b0(metrics: &mut ErMetrics, probe: &Probe) {
     }
 }
 
-fn score_id_list(
-    metrics: &mut ErMetrics,
-    scenario: &Scenario,
-    probe: &Probe,
-    ids: &[String],
-    k: usize,
-) {
+fn score_id_list(metrics: &mut ErMetrics, probe: &Probe, ids: &[String]) {
     metrics.probes += 1;
-    let top: BTreeSet<_> = ids.iter().take(k).cloned().collect();
     if probe.expect.abstain {
         metrics.abstain_total += 1;
-        if top.is_empty() {
+        if ids.is_empty() {
             metrics.abstain_correct += 1;
         }
         return;
     }
-    let expected: BTreeSet<_> = probe.expect.claim_ids.iter().cloned().collect();
+    let top: BTreeSet<_> = ids.iter().collect();
+    let expected: BTreeSet<_> = probe.expect.claim_ids.iter().collect();
     metrics.expected_hits += expected.len().max(1);
     let hits = top.intersection(&expected).count();
     metrics.hits_at_k += hits;
-    if !probe.include_history {
-        for id in &top {
-            if let Some(g) = scenario.gold.iter().find(|g| &g.id == id)
-                && g.status != "active"
-            {
-                metrics.stale_hits += 1;
-                metrics.ranked += 1;
-            }
-        }
-    }
 }
