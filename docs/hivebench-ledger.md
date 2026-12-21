@@ -35,8 +35,9 @@ Library entry points: `hivebench::run_controlled` / `hivebench::dry_run`
 
 For each probe:
 
-1. Charge **tool_schema** once from the condition’s `tools/list` JSON
-   (hivemind MCP tools for H/B2; smaller surfaces for B1b/B1c/Oracle; none for B0).
+1. Charge **tool_schema** once for the condition’s tool definitions.
+   H and B2 use the full Hivemind MCP list. B1b, B1c and Oracle use smaller
+   lists. B0 has no tools.
 2. Charge **query_formulation** from the probe query text (skipped for B0).
 3. Run the memory path for the condition (notes file, grep, oracle inject, or
    store `recall`).
@@ -53,7 +54,7 @@ Offline E-R metrics are still computed and attached to the `RunRecord`.
 
 | Category | Source | How counted |
 |---|---|---|
-| `tool_schema` | **Measured** | `chars÷4` over serialized tools/list JSON mirroring `crates/hivemind/src/mcp.rs` |
+| `tool_schema` | **Measured** | `chars÷4`, rounded up, over the compact JSON array of tool definitions (`tools/list` → `result.tools`), excluding the RPC envelope |
 | `query_formulation` | **Measured** | `chars÷4` over probe query string |
 | `retrieved_context` | **Measured** | `chars÷4` over `render_card` output (or notes / grep / oracle text) |
 | `followup_expansion` | **Measured** | `chars÷4` over L1 `ClaimDetail` JSON from `Store::get` |
@@ -65,6 +66,21 @@ Offline E-R metrics are still computed and attached to the `RunRecord`.
 The `chars÷4` heuristic matches `hivemind_engine::recall::estimate_tokens` (the
 engine’s own card budget estimator). Each ledger entry carries
 `source: measured | estimated`.
+
+## Keeping the MCP list current
+
+Hivebench embeds [the tool list](../crates/hivebench/src/mcp-tools.json) so it
+can run offline. The server test compares the full list against the MCP router,
+including order, descriptions and input schemas. After an intentional tool
+change, refresh the list from the repository root and review the diff.
+
+```bash
+UPDATE_HIVEBENCH_TOOLS=1 cargo test --locked -p hivemind --test service_mcp hivebench_tools_match_mcp
+git diff -- crates/hivebench/src/mcp-tools.json
+```
+
+For comparisons across revisions, rerun both H and B2 with the same tool list.
+Older runs used a hand-written list that omitted `brief` and the lease tools.
 
 ## What this proves / does not prove
 

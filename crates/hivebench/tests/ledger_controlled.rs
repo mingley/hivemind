@@ -4,7 +4,7 @@ use hivebench::baselines::Condition;
 use hivebench::harness::{LoopOptions, run_controlled};
 use hivebench::ledger::{Category, CountSource};
 use hivebench::scenario::load_scenario;
-use hivebench::tools::{hivemind_mcp_tools, tool_schema_tokens};
+use hivebench::tools::tool_schema_tokens;
 
 fn scenario_01() -> hivebench::Scenario {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -101,7 +101,6 @@ fn controlled_hivemind_records_measured_and_estimated_categories() {
 
     assert!(run.ledger.memory_attributable_tokens() > 0);
     assert!(run.ledger.measured_tokens() > run.ledger.estimated_tokens());
-    assert_eq!(hivemind_mcp_tools().len(), 9);
 }
 
 #[test]

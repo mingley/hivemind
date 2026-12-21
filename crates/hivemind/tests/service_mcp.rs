@@ -19,6 +19,28 @@ fn open_service() -> (tempfile::TempDir, Service) {
 }
 
 #[test]
+fn hivebench_tools_match_mcp() {
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../hivebench/src/mcp-tools.json");
+    let tools = serde_json::to_value(HiveMcp::tool_router().list_all()).unwrap();
+    if std::env::var("UPDATE_HIVEBENCH_TOOLS").as_deref() == Ok("1") {
+        // Keep one tool per line so changes to a single schema are easy to review.
+        let lines = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+        std::fs::write(&path, format!("[\n  {}\n]\n", lines.join(",\n  "))).unwrap();
+    }
+    let snapshot = std::fs::read_to_string(path).unwrap();
+    assert!(
+        serde_json::from_str::<serde_json::Value>(&snapshot).unwrap() == tools,
+        "MCP tools changed. Refresh with UPDATE_HIVEBENCH_TOOLS=1 cargo test --locked -p hivemind --test service_mcp hivebench_tools_match_mcp"
+    );
+}
+
+#[test]
 fn mcp_tools_list_names_in_deterministic_order() {
     // rmcp's ToolRouter::list_all sorts by name; that sorted order is what
     // clients see and must stay stable for prompt-cache friendliness.
