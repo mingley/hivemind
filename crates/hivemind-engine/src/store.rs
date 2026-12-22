@@ -107,7 +107,7 @@ pub struct Manifest {
     pub created_at: Timestamp,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Receipt {
     pub event: EventId,
     /// Log offset of the write. Readers can pass it as a cursor or as a
@@ -119,7 +119,7 @@ pub struct Receipt {
     pub replayed: bool,
     /// Active claims in the same scope that look similar. Corroborate,
     /// supersede, or link them rather than keep near-duplicates.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub similar: Vec<Card>,
 }
 

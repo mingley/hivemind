@@ -1155,16 +1155,7 @@ fn run_via_daemon(
             if out.json {
                 out.print_json(&result)
             } else {
-                println!(
-                    "{} {} at offset {}",
-                    if result["replayed"] == true {
-                        "already recorded"
-                    } else {
-                        "remembered"
-                    },
-                    result["claim"].as_str().unwrap_or("?"),
-                    result["offset"]
-                );
+                print_remember_receipt(&decode_receipt(result)?);
                 Ok(())
             }
         }
@@ -1252,7 +1243,7 @@ fn run_via_daemon(
             let result = backend
                 .call_daemon("retract", params)?
                 .expect("daemon backend");
-            daemon_receipt(&out, &result, "retracted")
+            daemon_receipt(&out, result, "retracted")
         }
         Command::Forget(args) => {
             let params = json!({
@@ -1264,7 +1255,7 @@ fn run_via_daemon(
             let result = backend
                 .call_daemon("forget", params)?
                 .expect("daemon backend");
-            daemon_receipt(&out, &result, "forgotten")
+            daemon_receipt(&out, result, "forgotten")
         }
         Command::Invalidate(args) => {
             let params = json!({
@@ -1277,7 +1268,7 @@ fn run_via_daemon(
             let result = backend
                 .call_daemon("invalidate", params)?
                 .expect("daemon backend");
-            daemon_receipt(&out, &result, "invalidated")
+            daemon_receipt(&out, result, "invalidated")
         }
         Command::Link(args) => {
             let params = json!({
@@ -1291,7 +1282,7 @@ fn run_via_daemon(
             let result = backend
                 .call_daemon("link", params)?
                 .expect("daemon backend");
-            daemon_receipt(&out, &result, "linked")
+            daemon_receipt(&out, result, "linked")
         }
         Command::Feedback(args) => {
             let params = json!({
@@ -1304,7 +1295,7 @@ fn run_via_daemon(
             let result = backend
                 .call_daemon("feedback", params)?
                 .expect("daemon backend");
-            daemon_receipt(&out, &result, "recorded feedback")
+            daemon_receipt(&out, result, "recorded feedback")
         }
         Command::Log(args) => {
             let params = json!({ "from": args.from, "limit": args.limit });
@@ -1589,15 +1580,16 @@ fn run_lease(store: &Store, actor: &Actor, cmd: LeaseCmd, out: &Output) -> Resul
     Ok(())
 }
 
-fn daemon_receipt(out: &Output, result: &serde_json::Value, verb: &str) -> Result<()> {
+fn decode_receipt(result: serde_json::Value) -> Result<Receipt> {
+    serde_json::from_value(result)
+        .context("hivemindd acknowledged the write but returned an unreadable receipt")
+}
+
+fn daemon_receipt(out: &Output, result: serde_json::Value, verb: &str) -> Result<()> {
     if out.json {
-        out.print_json(result)
+        out.print_json(&result)
     } else {
-        println!(
-            "{verb} at offset {}",
-            result["offset"].as_u64().unwrap_or(0)
-        );
-        Ok(())
+        out.receipt(&decode_receipt(result)?, verb)
     }
 }
 
@@ -1888,6 +1880,11 @@ fn remember(store: &Store, actor: &Actor, args: RememberArgs, out: &Output) -> R
     if out.json {
         return out.print_json(&receipt);
     }
+    print_remember_receipt(&receipt);
+    Ok(())
+}
+
+fn print_remember_receipt(receipt: &Receipt) {
     let claim = receipt.claim.map(|c| c.to_string()).unwrap_or_default();
     if receipt.replayed {
         println!("already recorded {claim} (offset {})", receipt.offset);
@@ -1900,7 +1897,6 @@ fn remember(store: &Store, actor: &Actor, args: RememberArgs, out: &Output) -> R
             println!("\n{}", render_card(card));
         }
     }
-    Ok(())
 }
 
 fn resolve_all(store: &Store, ids: &[String]) -> Result<Vec<ClaimId>> {

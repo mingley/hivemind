@@ -113,6 +113,12 @@ For file evidence on a conditional create, store it with `hivemind put` and
 pass its hash through `--evidence-artifact`. The MCP equivalents are
 `if_absent_about` and `evidence_artifacts`.
 
+With or without a running daemon, `remember` shows similar active claims
+in the same scope after a new write. If you retry `remember` or `feedback`
+with the same principal and idempotency key, the CLI marks the write as
+already recorded and shows its original offset. Scripts can read `replayed`
+and `offset` with `--json`.
+
 ### Pick up recent work on `main`
 
 To see the three newest active decisions from the last week, omit the search

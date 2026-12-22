@@ -127,6 +127,62 @@ fn recall_preserves_text_and_json_with_a_running_daemon() {
 }
 
 #[test]
+fn feedback_retry_keeps_the_original_offset_and_counts_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let write: Value = serde_json::from_str(&run(
+        dir,
+        &[
+            "remember",
+            "Parse tabular reports",
+            "--scope",
+            "project:app",
+            "--json",
+        ],
+    ))
+    .unwrap();
+    let id = write["claim"].as_str().unwrap();
+    let args = ["feedback", id, "helpful", "--idempotency-key", "report-1"];
+    assert_eq!(run(dir, &args), "recorded feedback (offset 1)\n");
+    let retry = run(dir, &args);
+    assert_eq!(retry, "already recorded feedback (offset 1)\n");
+
+    let _daemon = spawn(dir);
+    assert_eq!(run(dir, &args), retry);
+    let receipt: Value =
+        serde_json::from_str(&run(dir, &[&args[..], &["--json"]].concat())).unwrap();
+    assert_eq!(receipt["replayed"], true);
+    assert_eq!(receipt["offset"], 1);
+    let detail: Value = serde_json::from_str(&run(dir, &["show", id, "--json"])).unwrap();
+    assert_eq!(detail["feedback"]["helpful"], 1);
+}
+
+#[test]
+fn remember_shows_only_same_scope_matches_with_their_quarantine_label() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let statement = "The report parser accepts tab separated values";
+    let seed = |scope| {
+        let receipt: Value = serde_json::from_str(&run(
+            dir,
+            &[
+                "remember", statement, "--scope", scope, "--origin", "external", "--json",
+            ],
+        ))
+        .unwrap();
+        receipt["claim"].as_str().unwrap().to_owned()
+    };
+    let other = seed("project:other");
+    let same = seed("project:app");
+
+    let _daemon = spawn(dir);
+    let text = run(dir, &["remember", statement, "--scope", "project:app"]);
+    assert!(text.contains(&same), "{text}");
+    assert!(!text.contains(&other), "{text}");
+    assert!(text.contains("QUARANTINED"), "{text}");
+}
+
+#[test]
 fn a_worker_can_retry_after_release_and_brief_only_new_decisions() {
     for use_daemon in [false, true] {
         let tmp = tempfile::tempdir().unwrap();
