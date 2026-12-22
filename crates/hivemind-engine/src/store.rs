@@ -388,14 +388,14 @@ impl Store {
             event_codec: options.event_codec,
             _lock: lock,
         };
-        let pending: Vec<_> = store
-            .state
-            .read()
-            .claims()
-            .iter()
-            .filter(|r| r.status == Status::Forgotten)
-            .map(|r| r.id)
-            .collect();
+        let pending: Vec<_> = {
+            let state = store.state.read();
+            state
+                .tombstones
+                .keys()
+                .map(|&doc| state.claims[doc as usize].id)
+                .collect()
+        };
         for id in pending {
             store.forget(
                 &Actor::agent("hivemind-erasure-recovery"),
@@ -786,8 +786,8 @@ impl Store {
     /// Privacy erasure: append a tombstone, purge the claim payload from the
     /// log and projections, and delete blobs that nothing else references.
     /// Forgotten claims are never returned by recall (including `--history`).
-    /// Idempotent when the claim is already forgotten: re-runs the physical
-    /// purge in case a prior attempt was interrupted.
+    /// Retrying an erasure repeats physical cleanup in case it was interrupted,
+    /// then returns the original tombstone's event ID and offset.
     pub fn forget(
         &self,
         actor: &Actor,
@@ -803,18 +803,22 @@ impl Store {
             ));
         }
 
-        let (offset, kind, already) = {
+        let (assertion_offset, kind, tombstone) = {
             let state = self.state.read();
             let row = state
                 .row(&claim)
                 .ok_or_else(|| Error::NotFound(format!("claim {claim}")))?;
-            (row.offset, row.kind, row.status == Status::Forgotten)
+            (
+                row.offset,
+                row.kind,
+                state.tombstones.get(&row.doc).copied(),
+            )
         };
 
         // Collect exclusive blob hashes while the assert event still has them
         // (or from the redacted stub / tombstone on a re-run).
         let mut candidate_blobs = BTreeSet::new();
-        if let Ok(data) = self.load_claim_data(offset) {
+        if let Ok(data) = self.load_claim_data(assertion_offset) {
             for evidence in &data.provenance.evidence {
                 if let EvidenceRef::Artifact(hash) = evidence {
                     candidate_blobs.insert(*hash);
@@ -846,27 +850,35 @@ impl Store {
                 .collect()
         };
 
-        let receipt = if already {
+        let receipt = if let Some((event, offset)) = tombstone {
             // Re-purge without a second tombstone.
             Receipt {
-                event: EventId::generate(),
-                offset: self.next_offset(),
+                event,
+                offset,
                 claim: Some(claim),
                 replayed: true,
                 similar: Vec::new(),
             }
         } else {
-            self.commit_event(actor, idempotency_key, |_| {
+            let receipt = self.commit_event(actor, idempotency_key, |_| {
                 Ok(EventBody::ClaimForgotten {
                     claim,
                     reason: reason.clone(),
                     purged_blobs: purged_blobs.clone(),
                 })
-            })?
+            })?;
+            // This claim had no tombstone under the maintenance lock. A cached
+            // receipt must belong to another write and cannot authorize cleanup.
+            if receipt.replayed {
+                return Err(Error::Conflict(
+                    "idempotency key already used for another write".into(),
+                ));
+            }
+            receipt
         };
 
         // Physical purge of the ClaimAsserted payload (history rewrite).
-        self.redact_claim_asserted(offset, kind)?;
+        self.redact_claim_asserted(assertion_offset, kind)?;
 
         // Do not acknowledge erasure until every exclusive artifact is gone.
         for hash in &purged_blobs {

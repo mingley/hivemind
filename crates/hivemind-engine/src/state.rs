@@ -245,7 +245,9 @@ pub struct State {
     by_id: BTreeMap<ClaimId, u32>,
     by_scope: HashMap<Scope, ScopeClaims>,
     active: usize,
-    forgotten: usize,
+    // Original erasure event and offset by document. Only forgotten claims
+    // need this data. Document order also preserves the order of startup cleanup.
+    pub(crate) tombstones: BTreeMap<u32, (EventId, u64)>,
     pub(crate) by_entity: HashMap<Arc<str>, SmallVec<[u32; 1]>>,
     pub(crate) edges: Vec<EdgeRow>,
     edges_by_claim: HashMap<ClaimId, Vec<u32>>,
@@ -290,7 +292,7 @@ impl State {
             by_id: BTreeMap::new(),
             by_scope: HashMap::new(),
             active: 0,
-            forgotten: 0,
+            tombstones: BTreeMap::new(),
             by_entity: HashMap::new(),
             edges: Vec::new(),
             edges_by_claim: HashMap::new(),
@@ -346,7 +348,6 @@ impl State {
                 .active -= 1;
         }
         if row.status != Status::Forgotten {
-            self.forgotten += usize::from(status == Status::Forgotten);
             row.status = status;
         }
         Some(row)
@@ -391,7 +392,7 @@ impl State {
                 .map_or(0, |s| if history { s.docs.len() } else { s.active });
         }
         if history {
-            self.claims.len() - self.forgotten
+            self.claims.len() - self.tombstones.len()
         } else {
             self.active
         }
@@ -741,6 +742,7 @@ impl State {
             } => match self.deactivate(claim, Status::Forgotten) {
                 Some(row) => {
                     let doc = row.doc;
+                    self.tombstones.entry(doc).or_insert((event.id, offset));
                     self.shred_claim(claim, doc, reason, at, &by, purged_blobs);
                 }
                 None => known = false,

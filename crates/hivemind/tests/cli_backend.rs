@@ -158,6 +158,41 @@ fn feedback_retry_keeps_the_original_offset_and_counts_once() {
 }
 
 #[test]
+fn forget_retries_return_the_tombstone_even_after_later_writes_and_reopen() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let json = |args: &[&str]| -> Value {
+        serde_json::from_str(&run(dir, &[&["--json"][..], args].concat())).unwrap()
+    };
+    let claim = json(&["remember", "Obsolete report", "--scope", "project:app"]);
+    let id = claim["claim"].as_str().unwrap();
+    let forget = [
+        "forget",
+        id,
+        "--reason",
+        "expired",
+        "--idempotency-key",
+        "erase-report",
+    ];
+    let first = json(&forget);
+    assert_eq!(first["replayed"], false);
+    let later = json(&["remember", "Current report", "--scope", "project:app"]);
+    assert!(later["offset"].as_u64().unwrap() > first["offset"].as_u64().unwrap());
+
+    let check_retry = || {
+        let retry = json(&forget);
+        assert_eq!(retry["replayed"], true);
+        assert_eq!(retry["claim"], id);
+        assert_eq!(retry["offset"], first["offset"]);
+        assert_eq!(retry["event"], first["event"]);
+        assert_eq!(json(&["stats"])["events"], 3);
+    };
+    check_retry();
+    let _daemon = spawn(dir);
+    check_retry();
+}
+
+#[test]
 fn remember_shows_only_same_scope_matches_with_their_quarantine_label() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();

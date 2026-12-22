@@ -122,15 +122,49 @@ fn snapshot_cleanup_failure_prevents_erasure_acknowledgement() {
     let snapshot = store.checkpoint().unwrap().path;
     std::fs::remove_file(&snapshot).unwrap();
     std::fs::create_dir(&snapshot).unwrap();
+    let offset = store.next_offset();
     assert!(
         store
             .forget(&Actor::agent("privacy"), id, "privacy erasure", None)
             .is_err()
     );
+    let tombstone = store.events(offset, 1).unwrap()[0].1.id;
+    // An existing tombstone must not hide an ongoing cleanup failure.
+    assert!(
+        store
+            .forget(&Actor::agent("privacy"), id, "retry", None)
+            .is_err()
+    );
     std::fs::remove_dir(&snapshot).unwrap();
-    store
+    let receipt = store
         .forget(&Actor::agent("privacy"), id, "retry", None)
         .unwrap();
+    assert!(receipt.replayed);
+    assert_eq!((receipt.event, receipt.offset), (tombstone, offset));
+    assert_eq!(store.next_offset(), offset + 1);
+    assert!(store.verify().unwrap().is_ok());
+}
+
+#[test]
+fn erasure_requires_a_receipt_for_the_requested_claim() {
+    let src = tempfile::tempdir().unwrap();
+    let store = Store::open(src.path(), Options::default()).unwrap();
+    let (first, _) = seed(&store);
+    let (second, _) = seed(&store);
+    let actor = Actor::agent("privacy");
+    let erase = |id| store.forget(&actor, id, "expired", Some("erase-1".into()));
+    let original = erase(first).unwrap();
+    let next = store.next_offset();
+    assert!(matches!(
+        erase(second),
+        Err(hivemind_engine::Error::Conflict(_))
+    ));
+    assert_eq!(store.next_offset(), next);
+    assert_eq!(erase(first).unwrap().event, original.event);
+    assert_eq!(
+        store.get(&second, None).unwrap().statement,
+        "customer private text with supporting evidence"
+    );
     assert!(store.verify().unwrap().is_ok());
 }
 

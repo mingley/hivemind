@@ -498,9 +498,13 @@ hivemind forget clm_<id_or_prefix> --reason "GDPR erasure request #123"
 # Daemon JSON-RPC method name: forget
 ```
 
-Require a non-empty `--reason` (stored on the tombstone for audit). Re-running
-`forget` on an already-forgotten claim is idempotent and re-attempts physical
-purge if a prior run was interrupted.
+Supply a non-empty `--reason` for the audit record. If cleanup fails or the
+reply is lost, repeat `forget` with the same claim ID. Each retry runs cleanup
+again and reports any remaining error. Once cleanup succeeds, `--json` shows
+`replayed: true` with the original tombstone's `event` and `offset`, even after
+a restart or intervening writes. This also works without an idempotency key.
+If you use keys, give each erasure its own key. A key already used for another
+write causes a conflict before cleanup starts on a new claim.
 
 ### SLA
 
