@@ -144,8 +144,10 @@ query the counts describe the ranked candidates retained after the relevance
 cutoff. Raise `limit` or `budget` and reuse the original checkpoint if needed.
 
 The offset includes assertions first recorded at that position. A cursor
-from another store or beyond the current head fails. Start with a fresh
-brief if the store or filters change. The brief excludes quarantined,
+beyond the current head fails. If you reconnect to a different store,
+`brief` rejects the old `store_id` before waiting for `min_offset`. Request
+a fresh brief without `store_id`, `since_offset` or the old `min_offset`.
+Start with a fresh brief if the filters change. The brief excludes quarantined,
 tainted and inactive claims. It can miss later changes to earlier claims,
 including retractions. For full replay, call `watch_changes` using
 `from=as_of_offset` and the same `store_id`. Save each page's

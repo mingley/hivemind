@@ -495,10 +495,24 @@ fn mcp_stdio_brief_resumes_without_repeating_or_exposing_other_claims() {
     assert!(initial["store_id"].is_string());
     let cursor = initial["as_of_offset"].as_u64().unwrap();
 
+    // The next write hasn't arrived. A foreign checkpoint must still fail
+    // with the store mismatch, even when the caller supplies a write offset.
+    worker.expect_error(
+        "brief",
+        json!({"store_id":"previous-store", "since_offset":cursor, "min_offset":cursor}),
+        "different store",
+    );
+
     let mut linux = write("Use the system linker");
     linux["when"] = json!(["os=linux"]);
     // A read waiting for an offset must allow the same stdio session to write it.
-    worker.submit("brief", json!({"min_offset":cursor, "scopes":[scope]}));
+    worker.submit(
+        "brief",
+        json!({
+            "min_offset":cursor, "scopes":[scope],
+            "store_id":initial["store_id"], "since_offset":cursor
+        }),
+    );
     worker.submit("remember", linux);
     let mut replies = [worker.recv(), worker.recv()];
     replies.sort_by_key(|response| response["id"].as_u64().unwrap());

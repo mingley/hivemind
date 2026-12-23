@@ -138,7 +138,7 @@ impl Service {
                 ShowParams::deserialize(&params)?;
             }
             "brief" | BRIEF_FILTERED => {
-                BriefParams::deserialize(&params)?.validate_cursor()?;
+                BriefParams::deserialize(&params)?.validate_cursor(&self.store)?;
             }
             _ => {
                 RecallParams::deserialize(&params)?;
@@ -374,7 +374,7 @@ impl Service {
 
     fn brief(&self, params: Value) -> Result<Value> {
         let p: BriefParams = serde_json::from_value(params)?;
-        p.validate_cursor()?;
+        p.validate_cursor(&self.store)?;
         self.wait_if_needed(p.min_offset)?;
         let req = BriefRequest {
             text: p.query.unwrap_or_default(),
@@ -641,11 +641,21 @@ struct BriefParams {
 }
 
 impl BriefParams {
-    fn validate_cursor(&self) -> Result<()> {
+    fn validate_cursor(&self, store: &Store) -> Result<()> {
         anyhow::ensure!(
             self.store_id.is_some() == self.since_offset.is_some(),
             "brief requires store_id and since_offset together"
         );
+        // A write can advance the head, but it cannot change the store identity.
+        // Leave the offset range check to brief_since after the wait.
+        if let Some(id) = &self.store_id
+            && id != &store.manifest().store_id
+        {
+            return Err(hivemind_engine::Error::Invalid(
+                "brief cursor belongs to a different store".into(),
+            )
+            .into());
+        }
         Ok(())
     }
 }

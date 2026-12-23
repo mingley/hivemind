@@ -549,6 +549,30 @@ async fn guarded_rpc_validates_pairs_and_uses_the_shared_principal() {
 }
 
 #[test]
+fn brief_checks_the_store_before_waiting_for_a_write() {
+    let (_old_dir, old) = open_service();
+    let (_new_dir, new) = open_service();
+    let checkpoint = old.dispatch("brief", json!({})).unwrap();
+    let write = old
+        .dispatch(
+            "remember",
+            json!({"scope":"project:demo", "statement":"Use the system linker"}),
+        )
+        .unwrap();
+    let err = new
+        .dispatch(
+            "brief",
+            json!({
+                "store_id":checkpoint["store_id"],
+                "since_offset":checkpoint["as_of_offset"],
+                "min_offset":write["offset"]
+            }),
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("different store"), "{err:#}");
+}
+
+#[test]
 fn brief_counts_all_new_claims_even_beyond_the_ranked_pool() {
     let (_dir, svc) = open_service();
     for n in 0..12 {
