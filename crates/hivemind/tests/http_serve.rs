@@ -1456,6 +1456,35 @@ async fn mcp_uses_request_identity_and_binds_sessions() {
     );
     assert!(brief.get("cards").is_none());
 
+    // This server runs on one Tokio thread. Neither read may block the
+    // feedback request that advances the store to the requested offset.
+    let next = brief["as_of_offset"].as_u64().unwrap();
+    let (cards, detail, feedback) = tokio::join!(
+        tool(
+            9,
+            "recall",
+            json!({"scopes":["project:demo"], "min_offset":next})
+        ),
+        tool(
+            10,
+            "show",
+            json!({"id":decision["claim"], "min_offset":next})
+        ),
+        async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            tool(
+                11,
+                "feedback",
+                json!({"id":decision["claim"], "outcome":"helpful"}),
+            )
+            .await
+        },
+    );
+    assert_eq!(feedback["offset"], next);
+    assert_eq!(cards["as_of_offset"], next + 1);
+    assert_eq!(detail["feedback"]["helpful"], 1);
+    assert_eq!(detail["author"]["principal"], "bootstrap");
+
     req["id"] = 3.into();
     req["params"]["arguments"]["evidence_files"] = json!(["build-notes.md"]);
     let rejected = client

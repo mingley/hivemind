@@ -473,6 +473,33 @@ fn mcp_stdio_workers_hand_off_a_fenced_write() {
 }
 
 #[test]
+fn mcp_stdio_recall_and_show_can_wait_for_a_write_in_the_same_session() {
+    let tmp = tempfile::tempdir().unwrap();
+    let _daemon = DaemonGuard::spawn(tmp.path(), 30);
+    let mut worker = McpWorker::spawn(tmp.path(), "alice", "review");
+    let scope = "project:reports";
+    let first = worker.call("remember", json!({"scope":scope, "statement":"Use CSV"}));
+    let next = first["offset"].as_u64().unwrap() + 1;
+
+    // Let both reads start waiting before sending the write that satisfies them.
+    worker.submit("recall", json!({"scopes":[scope], "min_offset":next}));
+    worker.submit("show", json!({"id":first["claim"], "min_offset":next}));
+    thread::sleep(Duration::from_millis(75));
+    worker.submit(
+        "remember",
+        json!({"scope":scope, "statement":"Use JSON", "supersedes":[first["claim"]]}),
+    );
+    let mut replies = [worker.recv(), worker.recv(), worker.recv()];
+    replies.sort_by_key(|reply| reply["id"].as_u64().unwrap());
+    let [recall, detail, write] = replies.each_ref().map(mcp_value);
+    assert_eq!(write["offset"], next);
+    assert_eq!(recall["matched"], 1);
+    assert_eq!(recall["cards"][0]["id"], write["claim"]);
+    assert_eq!(detail["superseded_by"], write["claim"]);
+    assert_eq!(detail["author"]["session"], "review");
+}
+
+#[test]
 fn mcp_stdio_brief_resumes_without_repeating_or_exposing_other_claims() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
